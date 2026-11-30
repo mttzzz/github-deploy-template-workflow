@@ -73,6 +73,19 @@ on:
         required: false
         type: string
         default: 'ubuntu-latest'
+      # Раннер ВСЕХ job шаблона (opt-in): build-docker, prepare-k8s, deploy, sentry-finalize, notify. Пустой — прежнее
+      # поведение: build-docker идёт на build_runner (по умолчанию ubuntu-latest), остальные job — на ubuntu-latest. Задан —
+      # на нём идут все job, а build_runner игнорируется. Вызывающий берёт значение из переменной репозитория CI_RUNNER,
+      # чтобы переключать раннер без коммита (self-hosted раннеры платформы hive-ci ↔ GitHub-hosted):
+      #   runner: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+      # Переменная не задана — ubuntu-latest. Значение для платформы — имя набора раннеров (`hive`, `hive-<репо>`): раннеры
+      # платформы отдают шаблону общий BuildKit (шаг Detect platform BuildKit в build-docker). Вызов без этого входа ведёт
+      # себя как раньше.
+      runner:
+        description: 'Раннер всех job шаблона (runs-on): build-docker, prepare-k8s, deploy, sentry-finalize, notify. Пусто — прежнее поведение (build-docker на build_runner, остальные на ubuntu-latest). Вызывающий берёт значение из переменной репозитория CI_RUNNER с запасным ubuntu-latest.'
+        required: false
+        type: string
+        default: ''
       sentry_project:
         description: 'Sentry project slug (если отличается от app_name). Пусто → fallback на app_name. Пусто + нет SENTRY_AUTH_TOKEN → sentry-finalize пропускается.'
         required: false
@@ -224,7 +237,7 @@ on:
 
 jobs:
   build-docker:
-    runs-on: ${{ inputs.build_runner }}
+    runs-on: ${{ inputs.runner || inputs.build_runner }}
     defaults:
       run:
         shell: bash
@@ -283,6 +296,42 @@ jobs:
         id: start
         run: echo "time=$(date +%s)" >> $GITHUB_OUTPUT
 
+      # Платформа раннера. Self-hosted раннеры платформы hive-ci кладут в своё окружение CI_BUILDKIT_ENDPOINT=tcp://<хост>:<порт>
+      # — адрес общего BuildKit с постоянным кэшем слоёв; на раннерах GitHub этой переменной нет. Адрес верного вида и BuildKit
+      # отвечает — «режим платформы»: образ собирает этот BuildKit (docker-режим — builder remote в Set up Docker Buildx,
+      # host-режим — builder hive-remote из этого шага), а кэш GHA (type=gha) не используется: с раннера вне сети GitHub его
+      # выгрузка заметно дороже (бенч 2026-11-30: 50 с против 6 с на раннере GitHub), а общий BuildKit держит слои сам. Кэш
+      # реестра (вход registry_cache) режим платформы не трогает. Переменной нет, адрес не вида tcp://хост:порт или BuildKit
+      # не ответил — выход buildkit пуст (при заданной переменной — предупреждение в сводке), и сборка идёт ровно как раньше:
+      # builder docker-container на раннере и кэш GHA. Платформа — оптимизация, а не условие выкатки: недоступный общий
+      # BuildKit стоит скорости, а не выкатки.
+      - name: Detect platform BuildKit
+        id: platform
+        continue-on-error: true
+        run: |
+          ep="${CI_BUILDKIT_ENDPOINT:-}"
+          if [[ -z "$ep" ]]; then
+            echo "CI_BUILDKIT_ENDPOINT не задан: раннер без общего BuildKit, сборка как обычно"
+            exit 0
+          fi
+          if [[ ! "$ep" =~ ^tcp://[A-Za-z0-9._-]+:[0-9]{1,5}$ ]]; then
+            echo "::warning::CI_BUILDKIT_ENDPOINT=$(printf '%q' "${ep:0:100}") не вида tcp://хост:порт — общий BuildKit не используется, сборка как обычно (builder docker-container и кэш GHA)"
+            exit 0
+          fi
+          # create только записывает builder в локальное хранилище buildx (с недоступным адресом он ждёт свои 20 с), а связь с
+          # BuildKit проверяет inspect --bootstrap: он ждёт соединения, пока timeout его не оборвёт. Сразу после старта пода
+          # адрес BuildKit может ответить не с первой секунды — это тоже укладывается в ожидание bootstrap.
+          if ! out=$(timeout -k 5 30 docker buildx create --name hive-remote --driver remote "$ep" 2>&1 \
+            && timeout -k 5 20 docker buildx inspect --bootstrap hive-remote 2>&1); then
+            echo "$out"
+            echo "::warning::общий BuildKit ${ep} не отвечает (builder не создан или нет связи за 20 с) — сборка как обычно: builder docker-container и кэш GHA"
+            docker buildx rm --force hive-remote > /dev/null 2>&1 || true
+            exit 0
+          fi
+          grep -E '^(Status|BuildKit version):' <<< "$out" || true
+          echo "режим платформы: образ собирает общий BuildKit ${ep}"
+          echo "buildkit=${ep}" >> "$GITHUB_OUTPUT"
+
       - name: Checkout deploying repository
         uses: actions/checkout@v7.0.1
         with:
@@ -318,9 +367,15 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
         continue-on-error: true
 
+      # Режим платформы (шаг Detect platform BuildKit): builder remote на общий BuildKit платформы вместо docker-container на
+      # раннере — BuildKit уже запущен и держит кэш слоёв, его образ не тянется и контейнер не стартует. Без режима платформы
+      # входы прежние: driver docker-container (значение по умолчанию действия) и пустой endpoint.
       - name: Set up Docker Buildx
         if: inputs.build_mode != 'host'
         uses: docker/setup-buildx-action@v4.4.1
+        with:
+          driver: ${{ steps.platform.outputs.buildkit != '' && 'remote' || 'docker-container' }}
+          endpoint: ${{ steps.platform.outputs.buildkit }}
 
       # Отпечаток входов образа (opt-in: inputs_hash_script) — на том же checkout и по тому же Dockerfile, что пойдут в
       # сборку ниже. Отпечаток — оптимизация, а не условие выкатки: Bun не поставился, скрипт отказал или не уложился в
@@ -430,11 +485,19 @@ jobs:
       # host-режим: builder создаётся мгновенно, а его буст (pull buildkit-образа +
       # старт контейнера, ~8-9s) идёт в фоне параллельно с bun install / build:host.
       # build-push-action подхватит текущий builder; если буст ещё идёт — дождётся.
+      # Режим платформы (шаг Detect platform BuildKit): builder remote hive-remote уже создан и проверен тем шагом — берём его
+      # как текущий: образ buildkit не тянется, контейнер не стартует, буст в фоне не нужен.
       - name: Prepare buildx in background (host)
         if: inputs.build_mode == 'host'
+        env:
+          PLATFORM_BUILDKIT: ${{ steps.platform.outputs.buildkit }}
         run: |
-          docker buildx create --name host-packer --use > /dev/null
-          nohup docker buildx inspect --bootstrap > /dev/null 2>&1 &
+          if [[ -n "$PLATFORM_BUILDKIT" ]]; then
+            docker buildx use hive-remote
+          else
+            docker buildx create --name host-packer --use > /dev/null
+            nohup docker buildx inspect --bootstrap > /dev/null 2>&1 &
+          fi
 
       # Метка отпечатка входов образа: по ней следующая выкатка узнаёт, что образ можно не пересобирать (шаг reuse);
       # ставится и при force_rebuild. Без отпечатка (inputs_hash_script не задан или отпечаток не посчитан) выход ПУСТ, и
@@ -493,11 +556,14 @@ jobs:
           # кончается раньше. Откат 0735fcb касался упаковки build_mode=host, этот шаг он снял заодно.
           # registry_cache: тот же кэш ещё и в реестре, тегом <образ>:buildcache, — его читают сборки вне CI. Без входа
           # строка пуста, и build-push-action пустые строки списка пропускает: кэш только GHA, как раньше.
+          # Режим платформы (шаг Detect platform BuildKit): общий BuildKit держит кэш слоёв сам, а выгрузка кэша GHA с раннера
+          # вне сети GitHub дороже сборки, поэтому строки type=gha пусты (пустые строки списка build-push-action пропускает).
+          # Без режима платформы строки type=gha те же, что и раньше.
           cache-from: |
-            type=gha,scope=${{ inputs.app_name }}
+            ${{ steps.platform.outputs.buildkit == '' && format('type=gha,scope={0}', inputs.app_name) || '' }}
             ${{ inputs.registry_cache && format('type=registry,ref={0}/{1}{2}:buildcache', secrets.REGISTRY_NAME, github.repository, inputs.image_suffix) || '' }}
           cache-to: |
-            type=gha,mode=${{ inputs.cache_mode }},scope=${{ inputs.app_name }}
+            ${{ steps.platform.outputs.buildkit == '' && format('type=gha,mode={0},scope={1}', inputs.cache_mode, inputs.app_name) || '' }}
             ${{ inputs.registry_cache && format('type=registry,ref={0}/{1}{2}:buildcache,mode={3},image-manifest=true,oci-mediatypes=true', secrets.REGISTRY_NAME, github.repository, inputs.image_suffix, inputs.cache_mode) || '' }}
 
       - name: Build and push Docker image (retry)
@@ -513,11 +579,12 @@ jobs:
           build-args: |
             ${{ secrets.BUILD_ARGS }}
             SENTRY_RELEASE=${{ github.sha }}
+          # Кэш — как в первой попытке: строки type=gha только вне режима платформы.
           cache-from: |
-            type=gha,scope=${{ inputs.app_name }}
+            ${{ steps.platform.outputs.buildkit == '' && format('type=gha,scope={0}', inputs.app_name) || '' }}
             ${{ inputs.registry_cache && format('type=registry,ref={0}/{1}{2}:buildcache', secrets.REGISTRY_NAME, github.repository, inputs.image_suffix) || '' }}
           cache-to: |
-            type=gha,mode=${{ inputs.cache_mode }},scope=${{ inputs.app_name }}
+            ${{ steps.platform.outputs.buildkit == '' && format('type=gha,mode={0},scope={1}', inputs.cache_mode, inputs.app_name) || '' }}
             ${{ inputs.registry_cache && format('type=registry,ref={0}/{1}{2}:buildcache,mode={3},image-manifest=true,oci-mediatypes=true', secrets.REGISTRY_NAME, github.repository, inputs.image_suffix, inputs.cache_mode) || '' }}
 
       # === build_mode: host — build приложения на раннере, docker только пакует .output ===
@@ -563,6 +630,7 @@ jobs:
       # Пуш ТОЛЬКО через container-driver buildkit (Prepare buildx выше): движковый
       # пушер dockerd (docker push и buildx на default-builder) DOCR отвергает
       # с manifest invalid независимо от формата манифеста — проверено бенчем.
+      # Режим платформы: пушит общий BuildKit (builder remote) — это тоже собственный пушер BuildKit, не движковый.
       - name: Package and push image (host)
         id: push_host
         if: inputs.build_mode == 'host'
@@ -616,7 +684,7 @@ jobs:
   # вошедшему в GitHub. Каждый job, которому нужен кластер или реестр, входит сам из секретов: prepare-k8s — для kubectl
   # (namespace, якорь отката), deploy — для helm и kubectl выкатки.
   prepare-k8s:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     outputs:
       helm_params: ${{ steps.prepare_params.outputs.helm_params }}
       duration: ${{ steps.duration.outputs.time }}
@@ -814,7 +882,7 @@ jobs:
   # Deploy входит в кластер и в реестр чартов сам (учётные данные артефактом не передаются) и катит релиз.
   deploy:
     needs: [build-docker, prepare-k8s]
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     outputs:
       duration: ${{ steps.duration.outputs.time }}
       pin_failed: ${{ steps.pin_anchor.outputs.failed }}
@@ -1008,7 +1076,7 @@ jobs:
     # Образ переиспользован (отпечаток входов совпал) — новой сборки не было, значит и релиза Sentry для этого SHA нет:
     # создавать пустой релиз и архивировать прежние незачем.
     if: ${{ inputs.sentry_finalize && needs.deploy.result == 'success' && needs.build-docker.outputs.image_reused != 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     steps:
       - name: Checkout (для sentry-cli releases set-commits --auto — нужен локальный .git)
         uses: actions/checkout@v7.0.1
@@ -1029,7 +1097,8 @@ jobs:
             echo "::notice::sentry_project/app_name пустой — sentry-finalize пропущен"
             exit 0
           fi
-          curl -sL https://sentry.io/get-cli/ | bash
+          # sentry-cli уже на раннере платформы hive-ci (в его образе): установщик нужен только там, где его нет.
+          command -v sentry-cli > /dev/null || curl -sL https://sentry.io/get-cli/ | bash
           sentry-cli releases new "$SENTRY_RELEASE"
           sentry-cli releases set-commits "$SENTRY_RELEASE" --auto --ignore-missing \
             || echo "::warning::set-commits --auto не сработал (non-fatal — пропускаем suspect-commits)"
@@ -1054,7 +1123,7 @@ jobs:
   notify:
     needs: [build-docker, prepare-k8s, deploy]
     if: ${{ always() && (needs.build-docker.result != 'cancelled' || needs.prepare-k8s.result != 'cancelled') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     steps:
       - name: Prepare commit info
         id: commit_info
