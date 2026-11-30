@@ -612,11 +612,16 @@ jobs:
             nuxt-buildcache-${{ hashFiles('bun.lock') }}-
             nuxt-buildcache-
 
+      # SENTRY_DEFERRED_UPLOAD_FILE — путь манифеста отложенной загрузки карт Sentry (@mttzzz/nuxt-sentry ≥ 0.19.0): модуль
+      # не грузит карты внутри сборки, а по окончании клиентской сборки Vite пишет манифест и запускает загрузчик отдельным
+      # процессом; дожидается его шаг «Wait for Sentry source map upload (host)» в конце job. Модуль старше 0.19.0 и проекты
+      # без него переменную не читают: карты грузятся как раньше, внутри сборки.
       - name: Build application (host)
         if: inputs.build_mode == 'host'
         env:
           NODE_ENV: production
           SENTRY_RELEASE: ${{ github.sha }}
+          SENTRY_DEFERRED_UPLOAD_FILE: ${{ runner.temp }}/sentry-deferred-upload.json
           BUILD_ARGS: ${{ secrets.BUILD_ARGS }}
         run: |
           # BUILD_ARGS (VAR=val построчно) — те же пары, что в docker-режиме уходят
@@ -671,6 +676,43 @@ jobs:
           NUXT_DO_SPACES_SECRET: ${{ secrets.DO_SPACES_SECRET }}
           PUBLISH_CONCURRENCY: '32'
         run: bun ../scripts/publish-assets.ts
+
+      # Отложенная загрузка карт Sentry (см. SENTRY_DEFERRED_UPLOAD_FILE у шага сборки). Загрузчик стартует по окончании
+      # клиентской сборки Vite и работает параллельно со сборкой Nitro, упаковкой образа и заливкой CDN, поэтому обычно к
+      # этому шагу он уже закончил. Ждём его здесь, до helm: карты релиза должны лежать в Sentry раньше, чем поды получат
+      # трафик (события, пришедшие до карт, Sentry не пересимволизирует). Процесс раннер убьёт в конце job, отдельной job
+      # загрузку не вынести: под раннера hive-ci живёт одну job.
+      # Файлы рядом с манифестом пишет модуль: .pid — оболочка-обёртка (лидер своей группы процессов), .exit — код выхода
+      # загрузчика, .log — его вывод. Сбой и таймаут — предупреждение, не красный деплой: и раньше ошибка загрузки внутри
+      # сборки её не роняла. Таймаут 300 s — срок, за который CLI Sentry сам бросает ожидание сборки бандла.
+      # Манифеста нет (модуль старше 0.19.0, нет SENTRY_AUTH_TOKEN, не Nuxt) — шаг ничего не делает.
+      - name: Wait for Sentry source map upload (host)
+        if: inputs.build_mode == 'host'
+        env:
+          MANIFEST: ${{ runner.temp }}/sentry-deferred-upload.json
+        run: |
+          [[ -f "$MANIFEST" ]] || exit 0
+          started=$SECONDS
+          deadline=$((SECONDS + 300))
+          pid=$(cat "$MANIFEST.pid" 2>/dev/null || true)
+          while [[ ! -f "$MANIFEST.exit" ]] && (( SECONDS < deadline )); do
+            [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null && break
+            sleep 1
+          done
+          echo "::group::Загрузка sourcemap'ов в Sentry (ожидание в этом шаге: $((SECONDS - started)) s)"
+          cat "$MANIFEST.log" 2>/dev/null || true
+          echo "::endgroup::"
+          if [[ -f "$MANIFEST.exit" ]]; then
+            code=$(<"$MANIFEST.exit")
+            if [[ "$code" != "0" ]]; then
+              echo "::warning::Загрузка sourcemap'ов в Sentry завершилась с кодом ${code}: клиентские ошибки этого релиза могут прийти без исходников. Журнал — в группе выше; карты загрузит повторный прогон выкатки."
+            fi
+          elif [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+            kill -TERM -- "-$pid" 2>/dev/null || true
+            echo "::warning::Загрузка sourcemap'ов в Sentry не закончилась за 300 s и остановлена: клиентские ошибки этого релиза могут прийти без исходников. Карты загрузит повторный прогон выкатки."
+          else
+            echo "::warning::Загрузчик sourcemap'ов Sentry завершился, не оставив кода выхода: клиентские ошибки этого релиза могут прийти без исходников. Журнал — в группе выше; карты загрузит повторный прогон выкатки."
+          fi
 
       - name: Calculate duration
         id: duration
@@ -1070,7 +1112,8 @@ jobs:
   # - archive prior releases  → API list open releases проекта → archive всё кроме current. Active filter в UI чист.
   # Пропускается если sentry_finalize=false (сервисы без Sentry-проекта), SENTRY_AUTH_TOKEN
   # не передан или нет sentry_project/app_name.
-  # Для Nuxt-проектов часть этого уже делает sentryVitePlugin на build — повтор безвреден (idempotent API).
+  # Для Nuxt-проектов часть этого уже сделал загрузчик карт @mttzzz/nuxt-sentry (в build-docker, до 0.19.0 — sentryVitePlugin
+  # внутри сборки) — повтор безвреден (idempotent API).
   sentry-finalize:
     needs: [deploy, build-docker]
     # Образ переиспользован (отпечаток входов совпал) — новой сборки не было, значит и релиза Sentry для этого SHA нет:
