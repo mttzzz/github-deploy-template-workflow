@@ -318,9 +318,9 @@ jobs:
             echo "::warning::CI_BUILDKIT_ENDPOINT=$(printf '%q' "${ep:0:100}") не вида tcp://хост:порт — общий BuildKit не используется, сборка как обычно (builder docker-container и кэш GHA)"
             exit 0
           fi
-          # create только записывает builder в локальное хранилище buildx (с недоступным адресом он ждёт свои 20 с), а связь с
-          # BuildKit проверяет inspect --bootstrap: он ждёт соединения, пока timeout его не оборвёт. Сразу после старта пода
-          # адрес BuildKit может ответить не с первой секунды — это тоже укладывается в ожидание bootstrap.
+          # create только записывает builder в локальное хранилище buildx (на молчащий адрес он ждёт свои 20 с, но не падает), а
+          # связь с BuildKit проверяет inspect --bootstrap: он повторяет соединение, пока timeout его не оборвёт. Сразу после
+          # старта пода адрес BuildKit может ответить не с первой секунды — это тоже укладывается в ожидание bootstrap.
           if ! out=$(timeout -k 5 30 docker buildx create --name hive-remote --driver remote "$ep" 2>&1 \
             && timeout -k 5 20 docker buildx inspect --bootstrap hive-remote 2>&1); then
             echo "$out"
