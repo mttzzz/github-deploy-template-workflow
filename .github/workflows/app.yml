@@ -332,8 +332,30 @@ jobs:
           echo "режим платформы: образ собирает общий BuildKit ${ep}"
           echo "buildkit=${ep}" >> "$GITHUB_OUTPUT"
 
+      # Зеркало git платформы hive-ci. CI_GIT_MIRROR — соглашение раннера, как CI_BUILDKIT_ENDPOINT. Скрипт платформы
+      # докачивает в общее зеркало на /cache только новые коммиты и печатает его адрес, если коммит выкатки там есть. Тогда
+      # checkout ниже берёт объекты с локального диска (insteadOf в окружении шага), а не с github.com, где примерно каждое
+      # четвёртое соединение хайва идёт на десятки КБ/с (замер 30.11.2026: такой checkout висел до таймаута job).
+      # Скрипта нет (раннер GitHub) или коммита нет — адрес пуст, и checkout идёт на GitHub как раньше. Адрес origin в
+      # рабочем каталоге в любом случае остаётся GitHub. Тот же шаг стоит перед checkout в deploy и sentry-finalize.
+      # С сабмодулями зеркало не берём: относительный адрес сабмодуля (../x.git) отсчитался бы от адреса зеркала.
+      - name: Git mirror (hive)
+        id: git_mirror
+        if: ${{ !inputs.with_submodules }}
+        continue-on-error: true
+        env:
+          GIT_MIRROR_TOKEN: ${{ github.token }}
+        run: |
+          [[ -n "${CI_GIT_MIRROR:-}" && -x "$CI_GIT_MIRROR" ]] || exit 0
+          url=$("$CI_GIT_MIRROR" "$GITHUB_REPOSITORY" "$GITHUB_SHA") || true
+          if [[ -n "$url" ]]; then echo "url=$url" >> "$GITHUB_OUTPUT"; fi
+
       - name: Checkout deploying repository
         uses: actions/checkout@v7.0.1
+        env:
+          GIT_CONFIG_COUNT: ${{ steps.git_mirror.outputs.url && '1' || '0' }}
+          GIT_CONFIG_KEY_0: url.${{ steps.git_mirror.outputs.url }}.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/${{ github.repository }}
         with:
           submodules: ${{ inputs.with_submodules }}
           fetch-depth: 1
@@ -933,9 +955,24 @@ jobs:
         id: start
         run: echo "time=$(date +%s)" >> $GITHUB_OUTPUT
 
+      # Зеркало git платформы hive-ci — см. шаг Git mirror (hive) в build-docker.
+      - name: Git mirror (hive)
+        id: git_mirror
+        continue-on-error: true
+        env:
+          GIT_MIRROR_TOKEN: ${{ github.token }}
+        run: |
+          [[ -n "${CI_GIT_MIRROR:-}" && -x "$CI_GIT_MIRROR" ]] || exit 0
+          url=$("$CI_GIT_MIRROR" "$GITHUB_REPOSITORY" "$GITHUB_SHA") || true
+          if [[ -n "$url" ]]; then echo "url=$url" >> "$GITHUB_OUTPUT"; fi
+
       # Checkout нужен для современного пути: deploy/values.yaml из репо приложения.
       - name: Checkout
         uses: actions/checkout@v7.0.1
+        env:
+          GIT_CONFIG_COUNT: ${{ steps.git_mirror.outputs.url && '1' || '0' }}
+          GIT_CONFIG_KEY_0: url.${{ steps.git_mirror.outputs.url }}.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/${{ github.repository }}
 
       # Кластер и реестр чартов — со своими учётными данными job, из секретов. Раньше prepare-k8s упаковывал kubeconfig и
       # ~/.config/helm (после `helm registry login` там лежит логин и пароль реестра) в артефакт k8s-bundle, а deploy его
@@ -1121,8 +1158,23 @@ jobs:
     if: ${{ inputs.sentry_finalize && needs.deploy.result == 'success' && needs.build-docker.outputs.image_reused != 'true' }}
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     steps:
+      # Зеркало git платформы hive-ci — см. шаг Git mirror (hive) в build-docker. Здесь оно важнее всего: checkout тянет всю
+      # историю (около 90 МБ у ai.pushka.biz), а с зеркала это секунды.
+      - name: Git mirror (hive)
+        id: git_mirror
+        continue-on-error: true
+        env:
+          GIT_MIRROR_TOKEN: ${{ github.token }}
+        run: |
+          [[ -n "${CI_GIT_MIRROR:-}" && -x "$CI_GIT_MIRROR" ]] || exit 0
+          url=$("$CI_GIT_MIRROR" "$GITHUB_REPOSITORY" "$GITHUB_SHA") || true
+          if [[ -n "$url" ]]; then echo "url=$url" >> "$GITHUB_OUTPUT"; fi
       - name: Checkout (для sentry-cli releases set-commits --auto — нужен локальный .git)
         uses: actions/checkout@v7.0.1
+        env:
+          GIT_CONFIG_COUNT: ${{ steps.git_mirror.outputs.url && '1' || '0' }}
+          GIT_CONFIG_KEY_0: url.${{ steps.git_mirror.outputs.url }}.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/${{ github.repository }}
         with:
           fetch-depth: 0
       - name: Finalize + archive prior Sentry releases
