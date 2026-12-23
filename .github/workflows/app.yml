@@ -261,7 +261,6 @@ jobs:
       # Переиспользованный образ (отпечаток входов совпал с меткой образа под :deployed) — первым: сборки тогда не было.
       image_digest: ${{ steps.reuse.outputs.hit == 'true' && steps.reuse.outputs.digest || steps.push_docker.outputs.digest || steps.push_docker_retry.outputs.digest || steps.push_host.outputs.digest || steps.push_host_retry.outputs.digest }}
       image_reused: ${{ steps.reuse.outputs.hit }}
-      duration: ${{ steps.duration.outputs.time }}
       validation_error: ${{ steps.validate.outputs.error }}
     steps:
       - name: Validate required parameters
@@ -292,10 +291,6 @@ jobs:
             echo "::error::Validation failed"
             exit 1
           fi
-
-      - name: Start timer
-        id: start
-        run: echo "time=$(date +%s)" >> $GITHUB_OUTPUT
 
       # Платформа раннера. Self-hosted раннеры платформы hive-ci кладут в своё окружение CI_BUILDKIT_ENDPOINT=tcp://<хост>:<порт>
       # — адрес общего BuildKit с постоянным кэшем слоёв; на раннерах GitHub этой переменной нет. Адрес верного вида и BuildKit
@@ -737,13 +732,6 @@ jobs:
             echo "::warning::Загрузчик sourcemap'ов Sentry завершился, не оставив кода выхода: клиентские ошибки этого релиза могут прийти без исходников. Журнал — в группе выше; карты загрузит повторный прогон выкатки."
           fi
 
-      - name: Calculate duration
-        id: duration
-        run: |
-          END_TIME=$(date +%s)
-          DURATION=$((END_TIME - ${{ steps.start.outputs.time }}))
-          echo "time=${DURATION}s" >> $GITHUB_OUTPUT
-
   # Проверка кластера и якорь отката идут ПАРАЛЛЕЛЬНО со сборкой Docker образа. Учётные данные кластера и реестра между job НЕ
   # передаются артефактом: артефакты workflow видны всем, кто видит репозиторий, а в публичном репозитории-потребителе — любому
   # вошедшему в GitHub. Каждый job, которому нужен кластер или реестр, входит сам из секретов: prepare-k8s — для kubectl
@@ -752,12 +740,7 @@ jobs:
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     outputs:
       helm_params: ${{ steps.prepare_params.outputs.helm_params }}
-      duration: ${{ steps.duration.outputs.time }}
     steps:
-      - name: Start timer
-        id: start
-        run: echo "time=$(date +%s)" >> $GITHUB_OUTPUT
-
       - name: Get kubeconfig via API (no doctl needed)
         env:
           DO_TOKEN: ${{ secrets.DO_TOKEN }}
@@ -937,25 +920,11 @@ jobs:
           echo "::error::не удалось поставить якорь :deployed на ${DIGEST}"
           exit 1
 
-      - name: Calculate duration
-        id: duration
-        run: |
-          END_TIME=$(date +%s)
-          DURATION=$((END_TIME - ${{ steps.start.outputs.time }}))
-          echo "time=${DURATION}s" >> $GITHUB_OUTPUT
-
   # Deploy входит в кластер и в реестр чартов сам (учётные данные артефактом не передаются) и катит релиз.
   deploy:
     needs: [build-docker, prepare-k8s]
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
-    outputs:
-      duration: ${{ steps.duration.outputs.time }}
-      pin_failed: ${{ steps.pin_anchor.outputs.failed }}
     steps:
-      - name: Start timer
-        id: start
-        run: echo "time=$(date +%s)" >> $GITHUB_OUTPUT
-
       # Зеркало git платформы hive-ci — см. шаг Git mirror (hive) в build-docker.
       - name: Git mirror (hive)
         id: git_mirror
@@ -1113,7 +1082,6 @@ jobs:
           password: ${{ secrets.REGISTRY_PASSWORD }}
 
       - name: Pin deployed image as :deployed (якорь отката)
-        id: pin_anchor
         if: ${{ inputs.helm_atomic }}
         env:
           REPO_REF: ${{ secrets.REGISTRY_NAME }}/${{ github.repository }}${{ inputs.image_suffix }}
@@ -1130,17 +1098,10 @@ jobs:
             fi
             sleep $((attempt * 3))
           done
-          # Деплой уже прошёл и жив, поэтому провал якоря — не красный деплой: шаг помечает его выходом, а Telegram
-          # добавляет предупреждение (образ держится только тегом latest до следующей сборки).
+          # Деплой уже прошёл и жив, поэтому провал якоря — не красный деплой, а предупреждение в сводке прогона. Образ
+          # держится только тегом latest: если следующая выкатка упадёт или откатится, он потеряет тег, и zot удалит его
+          # через 1–25 ч.
           echo "::warning::не удалось поставить тег :deployed на ${DIGEST}"
-          echo "failed=true" >> "$GITHUB_OUTPUT"
-
-      - name: Calculate duration
-        id: duration
-        run: |
-          END_TIME=$(date +%s)
-          DURATION=$((END_TIME - ${{ steps.start.outputs.time }}))
-          echo "time=${DURATION}s" >> $GITHUB_OUTPUT
 
   # Sentry release finalize + auto-archive предыдущих:
   # - releases new            → создаёт release (no-op если уже создан implicitly SDK или vite-plugin'ом)
@@ -1216,9 +1177,12 @@ jobs:
               fi
             done
 
+  # Telegram — только о сбое: при успешной выкатке job пропускается и не занимает раннер. always() обязателен: без него
+  # job пропускался бы вместе с упавшими зависимостями. Ошибка конфигурации (validation_error) роняет build-docker, то
+  # есть тоже даёт failure.
   notify:
     needs: [build-docker, prepare-k8s, deploy]
-    if: ${{ always() && (needs.build-docker.result != 'cancelled' || needs.prepare-k8s.result != 'cancelled') }}
+    if: ${{ always() && contains(needs.*.result, 'failure') }}
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     steps:
       - name: Prepare commit info
@@ -1305,50 +1269,6 @@ jobs:
 
           ────────────────────
           🔗 <a href=\"https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}\">View Logs</a>"
-          
-          curl -s -X POST "https://api.telegram.org/bot${{ secrets.TELEGRAM_TOKEN }}/sendMessage" \
-            --data-urlencode "chat_id=${{ secrets.TELEGRAM_CHAT_ID }}" \
-            --data-urlencode "text=$MESSAGE" \
-            --data-urlencode "parse_mode=HTML" \
-            --data-urlencode "disable_web_page_preview=true"
-  
-      - name: Send Success Telegram Message
-        if: ${{ needs.deploy.result == 'success' }}
-        env:
-          COMMIT_HTML: ${{ steps.commit_info.outputs.html }}
-          PIN_FAILED: ${{ needs.deploy.outputs.pin_failed }}
-          IMAGE_REUSED: ${{ needs.build-docker.outputs.image_reused }}
-        run: |
-          # Якорь отката не поставлен: деплой жив, но образ держится только тегом latest, и если следующая выкатка
-          # упадёт или откатится, он потеряет тег (пустой выход — якорь поставлен или helm_atomic выключен).
-          PIN_NOTE=""
-          if [[ "$PIN_FAILED" == "true" ]]; then
-            PIN_NOTE=$'\n\n'"⚠️ <b>Якорь отката :deployed не поставлен</b> — образ держится только тегом latest: если следующая выкатка упадёт или откатится, он потеряет тег, и zot удалит его через 1–25 ч"
-          fi
-          # Входы образа не изменились (отпечаток совпал с :deployed): выкачен работающий digest, поды не перезапускались, если не
-          # менялись values.
-          REUSE_NOTE=""
-          if [[ "$IMAGE_REUSED" == "true" ]]; then
-            REUSE_NOTE=$'\n\n'"♻️ <b>Образ не пересобирался</b> — входы те же, что у работающего; поды перезапускаются только при смене values"
-          fi
-
-          MESSAGE="🟢 <b>DEPLOY SUCCESSFUL</b> · <code>${{ inputs.app_name }}</code>
-
-          👤 <b>Author:</b> <code>${{ github.actor }}</code>
-          📦 <b>Repo:</b> <code>${{ github.repository }}</code>
-          🚀 <b>App:</b> <code>${{ inputs.app_name }}</code> (образ <code>${{ github.repository }}${{ inputs.image_suffix }}</code>)
-
-          ────────────────────
-          💬 <b>Commit:</b>
-          <a href=\"https://github.com/${{ github.repository }}/commit/${{ github.sha }}\">$COMMIT_HTML</a>
-
-          ────────────────────
-          ⏱️ <b>Performance:</b>
-          ├ 🐳 Build: <code>${{ needs.build-docker.outputs.duration }}</code>
-          ├ ☸️ Prepare: <code>${{ needs.prepare-k8s.outputs.duration }}</code>
-          └ 📤 Deploy: <code>${{ needs.deploy.outputs.duration }}</code>
-
-          🔗 <a href=\"https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}\">View Action Run</a>${REUSE_NOTE}${PIN_NOTE}"
           
           curl -s -X POST "https://api.telegram.org/bot${{ secrets.TELEGRAM_TOKEN }}/sendMessage" \
             --data-urlencode "chat_id=${{ secrets.TELEGRAM_CHAT_ID }}" \
