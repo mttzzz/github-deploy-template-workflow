@@ -1,10 +1,10 @@
 name: deploy template
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # helm_atomic: деплой ждёт готовности подов (`helm upgrade --wait`, до helm_timeout), и следующий пуш не
-  # должен его отменять: SIGINT посреди ожидания оставляет релиз в pending-upgrade, откат не успевает
-  # дойти до конца. Поэтому такие деплои встают в очередь друг за другом. Без helm_atomic — прежнее
-  # поведение (устаревший деплой отменяется следующим пушем).
+  # helm_atomic: the deploy waits for the pods to become ready (`helm upgrade --wait`, up to helm_timeout), and
+  # the next push must not cancel it: SIGINT in the middle of the wait leaves the release in pending-upgrade, the
+  # rollback does not manage to finish. So such deploys queue up one after another. Without helm_atomic, the
+  # previous behavior (the next push cancels the outdated deploy).
   cancel-in-progress: ${{ !inputs.helm_atomic }}
 
 on:
@@ -37,33 +37,35 @@ on:
         required: false
         type: string
         default: 'min'
-      # Выжимка стандартных раннеров (бенч 2026-07, mailer): build приложения на раннере
-      # быстрее multi-stage docker-билда (нет docker-налога на install), а КЭШИ НЕ ИСПОЛЬЗУЮТСЯ
-      # НАМЕРЕННО — restore из сети (gha/registry/actions-cache) стабильно дороже холодной
-      # пересборки (bun install ~4-6s против 8-22s restore). Требования к репо в host-режиме:
-      # package.json script `build:host` (полный build до .output) + `Dockerfile.host`
-      # (тонкая упаковка .output). Контекст сборки — корень репо (docker_context игнорируется).
+      # Summary for standard runners (bench 2026-07, mailer): building the app on the runner is
+      # faster than a multi-stage docker build (no docker tax on install), and CACHES ARE DELIBERATELY
+      # NOT USED: restore from the network (gha/registry/actions-cache) is consistently more expensive than a cold
+      # rebuild (bun install ~4-6s vs 8-22s restore). Requirements for the repo in host mode:
+      # package.json script `build:host` (full build down to .output) + `Dockerfile.host`
+      # (thin packaging of .output). The build context is the repo root (docker_context is ignored).
       build_mode:
         description: 'Стратегия сборки: docker (default, multi-stage Dockerfile) | host (build на раннере, docker только пакует .output через Dockerfile.host).'
         required: false
         type: string
         default: 'docker'
-      # Версия Bun, которой шаблон исполняет Bun на раннере: build_mode=host — установка зависимостей и сборка .output;
-      # отпечаток входов (inputs_hash_script) — скрипт и его пробная установка зависимостей той же командой, что в
-      # Dockerfile. Рантайм образа пинует свою (FROM в Dockerfile / Dockerfile.host / базе), а `latest` резолвится в момент
-      # сборки: в день релиза Bun сборка шла бы новой версией, исполнение — старой, и смена версии
-      # приезжала бы в прод без коммита в репо; пробная установка другой версией могла бы поставить не то дерево, что в
-      # образе. Репо с пином передаёт ту же X.Y.Z, что в образе.
-      # Default `1.5.0` — версия Bun проектов на платформе: той же версией собран образ раннера дорожек (herdr-lanes).
-      # `latest` больше не default: резолвился бы в момент сборки и дрейфовал бы без коммита в репо.
+      # The Bun version with which the template runs Bun on the runner: for build_mode=host, installing dependencies
+      # and building .output; for the input hash (inputs_hash_script), running the script and its trial dependency
+      # install with the same command as in the Dockerfile. The image runtime pins its own (FROM in Dockerfile /
+      # Dockerfile.host / base), while `latest` resolves at build time: on the day of a Bun release the build would
+      # run on the new version and execution on the old one, and the version change would reach production without a
+      # commit in the repo; a trial install with a different version could install a tree different from the one in
+      # the image. A repo with a pin passes the same X.Y.Z as in the image.
+      # Default `1.5.0` is the Bun version of the projects on the platform: the lane runner image (herdr-lanes) is
+      # built with the same version.
+      # `latest` is no longer the default: it would resolve at build time and drift without a commit in the repo.
       bun_version:
         description: 'Версия Bun для build_mode=host и для скрипта отпечатка входов inputs_hash_script (bun-version у setup-bun): точная X.Y.Z, как у рантайма образа. Default 1.5.0.'
         required: false
         type: string
         default: '1.5.0'
-      # Только для build_mode=host. Требует в проекте experimental.buildCache: true в nuxt.config
-      # И обязательной проверки манифеста в build:host (см. ниже) — известен баг nuxt#33999,
-      # где протухший кэш даёт 404 на чанках (белый экран). Без проверки НЕ включать.
+      # Only for build_mode=host. Requires experimental.buildCache: true in the project's nuxt.config
+      # AND a mandatory manifest check in build:host (see below): there is a known bug nuxt#33999,
+      # where a stale cache gives 404 on chunks (white screen). Do NOT enable without the check.
       build_cache:
         description: 'Кэшировать инкрементальный build-кэш Nuxt между запусками (node_modules/.cache/nuxt).'
         required: false
@@ -74,14 +76,15 @@ on:
         required: false
         type: string
         default: 'ubuntu-latest'
-      # Раннер ВСЕХ job шаблона (opt-in): build-docker, prepare-k8s, deploy, sentry-finalize, notify. Пустой — прежнее
-      # поведение: build-docker идёт на build_runner (по умолчанию ubuntu-latest), остальные job — на ubuntu-latest. Задан —
-      # на нём идут все job, а build_runner игнорируется. Вызывающий берёт значение из переменной репозитория CI_RUNNER,
-      # чтобы переключать раннер без коммита (self-hosted раннеры платформы hive-ci ↔ GitHub-hosted):
+      # Runner for ALL jobs of the template (opt-in): build-docker, prepare-k8s, deploy, sentry-finalize, notify.
+      # Empty: the previous behavior, build-docker runs on build_runner (ubuntu-latest by default), the other jobs on
+      # ubuntu-latest. Set: all jobs run on it, and build_runner is ignored. The caller takes the value from the
+      # repository variable CI_RUNNER to switch runners without a commit (self-hosted runners of the hive-ci platform
+      # ↔ GitHub-hosted):
       #   runner: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
-      # Переменная не задана — ubuntu-latest. Значение для платформы — имя набора раннеров (`hive`, `hive-<репо>`): раннеры
-      # платформы отдают шаблону общий BuildKit (шаг Detect platform BuildKit в build-docker). Вызов без этого входа ведёт
-      # себя как раньше.
+      # Variable not set: ubuntu-latest. The value for the platform is the runner set name (`hive`, `hive-<repo>`):
+      # the platform runners give the template a shared BuildKit (step Detect platform BuildKit in build-docker).
+      # A call without this input behaves as before.
       runner:
         description: 'Раннер всех job шаблона (runs-on): build-docker, prepare-k8s, deploy, sentry-finalize, notify. Пусто — прежнее поведение (build-docker на build_runner, остальные на ubuntu-latest). Вызывающий берёт значение из переменной репозитория CI_RUNNER с запасным ubuntu-latest.'
         required: false
@@ -97,9 +100,9 @@ on:
         required: false
         type: boolean
         default: true
-      # Монорепо: путь контекста сборки + Dockerfile + суффикс repo для образа — раздельные деплои
-      # app (корень) и микросервисов (services/<name>/) одним шаблоном. Default = поведение app:
-      # context=., Dockerfile в корне, без суффикса → другие проекты не затронуты.
+      # Monorepo: build context path + Dockerfile + repo suffix for the image: separate deploys of
+      # the app (root) and microservices (services/<name>/) with one template. Default = the app behavior:
+      # context=., Dockerfile in the root, no suffix → other projects are not affected.
       docker_context:
         description: 'Build context (монорепо-сервис → services/<name>).'
         required: false
@@ -115,11 +118,11 @@ on:
         required: false
         type: string
         default: ''
-      # Opt-in (ai.pushka.biz): публикация immutable-ассетов билда (_nuxt/_fonts) в Spaces CDN
-      # ШАГОМ ПАЙПЛАЙНА после build, а не на старте пода (инцидент 31.07: blind PUT 1548 файлов
-      # из пода = 88s и crash-loop под startup probe; с раннера ~12s при concurrency=32).
-      # Только build_mode=host: шаг работает по .output/public в workspace. Требует в репо
-      # scripts/publish-assets.ts и secrets DO_SPACES_KEY/DO_SPACES_SECRET.
+      # Opt-in (ai.pushka.biz): publishing the build's immutable assets (_nuxt/_fonts) to the Spaces CDN
+      # as a PIPELINE STEP after build, not at pod startup (incident 31.07: blind PUT of 1548 files
+      # from the pod = 88s and a crash-loop under the startup probe; from the runner ~12s at concurrency=32).
+      # Only build_mode=host: the step works on .output/public in the workspace. Requires
+      # scripts/publish-assets.ts in the repo and secrets DO_SPACES_KEY/DO_SPACES_SECRET.
       publish_assets_cdn:
         description: 'Публиковать ассеты билда в Spaces CDN шагом после host-build.'
         required: false
@@ -136,11 +139,12 @@ on:
         type: string
         default: 'fra1.digitaloceanspaces.com'
 
-      # Выкатка с ожиданием (opt-in). Без неё `helm upgrade` возвращается, как только манифесты применены, и
-      # CrashLoop нового образа даёт зелёный деплой. С ней helm ждёт готовности подов НОВОЙ ревизии и при
-      # провале откатывает релиз: красный деплой = релиз не сменился, и уведомление в Telegram говорит об этом
-      # прямо. cancel-in-progress при этом выключен (см. concurrency). Заодно включается якорь отката
-      # `:deployed` (шаги Anchor и Pin): прежний digest не теряет тег и после отката.
+      # Rollout with waiting (opt-in). Without it `helm upgrade` returns as soon as the manifests are applied, and
+      # a CrashLoop of the new image gives a green deploy. With it helm waits for the pods of the NEW revision to
+      # become ready and on failure rolls the release back: red deploy = the release did not change, and the Telegram
+      # notification says so plainly. cancel-in-progress is then off (see concurrency). It also enables the
+      # `:deployed` rollback anchor (steps Anchor and Pin): the previous digest does not lose its tag even after a
+      # rollback.
       helm_atomic:
         description: 'helm upgrade с ожиданием готовности и откатом при провале: --wait --timeout helm_timeout + откат (Helm 3: --atomic, Helm 4: --rollback-on-failure; флаг выбирается по версии helm на раннере). Отключает cancel-in-progress: деплои встают в очередь. Включает якорь отката :deployed.'
         required: false
@@ -152,48 +156,51 @@ on:
         type: string
         default: '15m'
 
-      # Переиспользование работающего образа (opt-in). Сервис монорепо собирается из корня, и широкий фильтр путей
-      # (общий лок-файл, корневой package.json, общие пакеты) запускает выкатку от правок, которые его образ не
-      # меняют. Отпечаток входов образа считает сам шаблон шагом job build-docker — на том же checkout и по тому же
-      # Dockerfile, что и сборка, скриптом вызывающего (у ai.pushka.biz — scripts/docker/image-inputs-hash.ts): отдельный
-      # job вызывающего стоил бы минимум биллинговую минуту на КАЖДЫЙ запуск. Если тот же отпечаток стоит меткой
-      # `deploy.inputs-hash` на образе под :deployed, сборка пропускается и выкатывается тот же digest: helm upgrade с тем
-      # же образом и values под не трогает. Иначе образ собирается как обычно и получает эту метку. Нужен якорь
-      # :deployed — поэтому только вместе с helm_atomic, и только build_mode=docker. Пустой вход — прежнее поведение:
-      # шаги отпечатка не исполняются, метки нет.
+      # Reusing the running image (opt-in). A monorepo service is built from the root, and a wide path filter
+      # (shared lockfile, root package.json, shared packages) triggers a rollout on edits that do not change its
+      # image. The template itself computes the image input hash in a step of job build-docker, on the same checkout
+      # and from the same Dockerfile as the build, using the caller's script (in ai.pushka.biz it is
+      # scripts/docker/image-inputs-hash.ts): a separate job in the caller would cost at least a billable minute on
+      # EVERY run. If the same hash is set as the label `deploy.inputs-hash` on the image under :deployed, the build
+      # is skipped and the same digest is rolled out: helm upgrade with the same image and values does not touch the
+      # pod. Otherwise the image is built as usual and gets this label. Needs the :deployed anchor, so only together
+      # with helm_atomic, and only build_mode=docker. Empty input: the previous behavior, the hash steps do not run,
+      # there is no label.
       inputs_hash_script:
         description: 'Скрипт отпечатка входов образа (Bun, путь от корня репо): `bun <скрипт> --dockerfile <dockerfile> --context <docker_context> [--workflow <workflow вызывающего>]` печатает sha256 (hex), код выхода ≠ 0 — отказ. Совпал с меткой deploy.inputs-hash образа :deployed — сборка пропускается, выкатывается тот же digest. Только с helm_atomic=true и build_mode=docker; Bun — версии bun_version.'
         required: false
         type: string
         default: ''
-      # Отпечаток видит входы из git, а базовый образ по тегу, apt-пакеты и то, что сборка качает из сети, — нет: без
-      # пересборки они доезжают только с ближайшей правкой входов. Отпечаток при этом всё равно считается и уходит
-      # меткой в новую сборку — следующая выкатка с теми же входами переиспользует уже её.
+      # The hash sees inputs from git, but not the base image by tag, apt packages, or what the build downloads from
+      # the network: without a rebuild they arrive only with the next change of the inputs. The hash is still
+      # computed and goes as a label into the new build, so the next rollout with the same inputs reuses that build.
       force_rebuild:
         description: 'Собрать образ заново даже при совпавшем отпечатке входов (inputs_hash_script); метка отпечатка ставится и на новую сборку.'
         required: false
         type: boolean
         default: false
 
-      # Кэш слоёв в реестре рядом с образом (opt-in). Кэш GHA (type=gha) виден только внутри Actions, а тот же Dockerfile
-      # собирают и вне CI: ai.pushka.biz собирает образ omp-chat на машине разработчика на бампе харнеса, для смоука до мёржа,
-      # и без общего кэша каждая такая сборка холодная — гигабайты apt-слоёв заново. Со входом сборка пишет кэш ещё и в
-      # реестр, тегом `<образ>:buildcache` (type=registry, режим cache_mode), и читает его вместе с кэшем GHA; сборка вне
-      # CI берёт его `--cache-from type=registry,ref=<образ>:buildcache` и неизменные слои не пересобирает. Пустой вход —
-      # прежнее поведение: кэш только в GHA.
+      # Layer cache in the registry next to the image (opt-in). The GHA cache (type=gha) is visible only inside
+      # Actions, but the same Dockerfile is also built outside CI: ai.pushka.biz builds the omp-chat image on the
+      # developer's machine on a harness bump, for a smoke test before merge, and without a shared cache every such
+      # build is cold: gigabytes of apt layers again. With this input the build also writes the cache to the
+      # registry, under the tag `<image>:buildcache` (type=registry, mode cache_mode), and reads it along with the
+      # GHA cache; a build outside CI takes it with `--cache-from type=registry,ref=<image>:buildcache` and does not
+      # rebuild unchanged layers. Empty input: the previous behavior, cache only in GHA.
       registry_cache:
         description: 'Писать кэш слоёв ещё и в реестр, тегом <образ>:buildcache (type=registry, режим cache_mode), и читать его на сборке вместе с кэшем GHA: по нему тот же Dockerfile собирают вне CI (--cache-from). Только build_mode=docker.'
         required: false
         type: boolean
         default: false
 
-      # Namespace релиза (opt-in). Пустой — namespace текущего контекста kubeconfig (default), прежнее поведение. Задан —
-      # prepare-k8s и deploy ставят его контексту своего kubeconfig (каждый выписывает его себе сам), и все helm и kubectl
-      # шаблона (якорь отката, выкатка, доп. релизы, рестарт) работают в нём. Namespace шаблон НЕ создаёт: его вместе с
-      # метками Pod Security и сетевыми политиками заводит инфраструктура кластера, а выкатка в несуществующий namespace
-      # падает на prepare-k8s с понятной ошибкой, а не создаёт голый namespace без защиты. Перенос релиза в другой
-      # namespace — новая установка рядом со старой: релиз в прежнем namespace шаблон не трогает, его снимают руками
-      # (`helm uninstall <релиз> -n <прежний>`), когда вызывающие переключены на новый адрес.
+      # Release namespace (opt-in). Empty: the namespace of the current kubeconfig context (default), the previous
+      # behavior. Set: prepare-k8s and deploy set it on the context of their kubeconfig (each writes its own), and all
+      # of the template's helm and kubectl commands (rollback anchor, rollout, extra releases, restart) work in it.
+      # The template does NOT create the namespace: the cluster infrastructure creates it together with its Pod Security
+      # labels and network policies, and a rollout into a nonexistent namespace fails at prepare-k8s with a clear error
+      # instead of creating a bare unprotected namespace. Moving a release to another namespace is a new install next to
+      # the old one: the template does not touch the release in the previous namespace; it is removed by hand
+      # (`helm uninstall <release> -n <previous>`) once the callers have been switched to the new address.
       namespace:
         description: 'Namespace релиза: helm и kubectl шаблона работают в нём. Пустой — namespace контекста kubeconfig (default). Namespace должен существовать: шаблон его не создаёт.'
         required: false
@@ -261,14 +268,14 @@ jobs:
       DOCKER_BUILD_RECORD_RETENTION_DAYS: 1
     outputs:
       docker_tag: ${{ steps.export_tag.outputs.tag }}
-      # Digest только что запушенного образа. Деплой ссылается на образ по digest, а не по
-      # :latest — тогда pod spec меняется каждый деплой и роллаут стартует сам, без лишнего
-      # `kubectl rollout restart` (−5s). Теги при этом не копятся, а старые слои подчищает GC
-      # регистри. Digest НЕ секрет; полный ref собирается в deploy-job, где доступен
-      # secrets.REGISTRY_NAME (GitHub зануляет любой output со значением секрета).
-      # Ретрай-шаги идут в цепочке ПОСЛЕ своей первой попытки: если та упала на пуше, digest
-      # несёт повтор. Пустой output ложен для `||`, поэтому побеждает первый непустой.
-      # Переиспользованный образ (отпечаток входов совпал с меткой образа под :deployed) — первым: сборки тогда не было.
+      # Digest of the image just pushed. The deploy references the image by digest, not by
+      # :latest: then the pod spec changes on every deploy and the rollout starts by itself, without an extra
+      # `kubectl rollout restart` (−5s). Tags don't pile up this way, and the registry GC cleans up
+      # old layers. The digest is NOT a secret; the full ref is assembled in the deploy job, where
+      # secrets.REGISTRY_NAME is available (GitHub blanks any output that contains a secret's value).
+      # Retry steps come in the chain AFTER their first attempt: if that one failed on push, the retry
+      # carries the digest. An empty output is falsy for `||`, so the first non-empty one wins.
+      # A reused image (inputs hash matched the label of the image under :deployed) comes first: there was no build then.
       image_digest: ${{ steps.reuse.outputs.hit == 'true' && steps.reuse.outputs.digest || steps.push_docker.outputs.digest || steps.push_docker_retry.outputs.digest || steps.push_host.outputs.digest || steps.push_host_retry.outputs.digest }}
       image_reused: ${{ steps.reuse.outputs.hit }}
       validation_error: ${{ steps.validate.outputs.error }}
@@ -282,7 +289,7 @@ jobs:
           if [[ "${{ inputs.with_submodules }}" == "true" && -z "${{ secrets.GIT_TOKEN }}" ]]; then
             ERRORS="${ERRORS}❌ with_submodules=true, но GIT_TOKEN не передан\n"
           fi
-          # Значение входа — через env, а не подстановкой в текст скрипта: строка вызывающего не исполняется.
+          # The input value goes through env, not substitution into the script text: the caller's string is not executed.
           if [[ -n "$INPUTS_HASH_SCRIPT" ]]; then
             if [[ "${{ inputs.helm_atomic }}" != "true" ]]; then
               ERRORS="${ERRORS}❌ inputs_hash_script требует helm_atomic=true: без якоря :deployed сравнивать не с чем\n"
@@ -302,15 +309,17 @@ jobs:
             exit 1
           fi
 
-      # Платформа раннера. Self-hosted раннеры платформы hive-ci кладут в своё окружение CI_BUILDKIT_ENDPOINT=tcp://<хост>:<порт>
-      # — адрес общего BuildKit с постоянным кэшем слоёв; на раннерах GitHub этой переменной нет. Адрес верного вида и BuildKit
-      # отвечает — «режим платформы»: образ собирает этот BuildKit (docker-режим — builder remote в Set up Docker Buildx,
-      # host-режим — builder hive-remote из этого шага), а кэш GHA (type=gha) не используется: с раннера вне сети GitHub его
-      # выгрузка заметно дороже (бенч 2026-11-30: 50 с против 6 с на раннере GitHub), а общий BuildKit держит слои сам. Кэш
-      # реестра (вход registry_cache) режим платформы не трогает. Переменной нет, адрес не вида tcp://хост:порт или BuildKit
-      # не ответил — выход buildkit пуст (при заданной переменной — предупреждение в сводке), и сборка идёт ровно как раньше:
-      # builder docker-container на раннере и кэш GHA. Платформа — оптимизация, а не условие выкатки: недоступный общий
-      # BuildKit стоит скорости, а не выкатки.
+      # Runner platform. Self-hosted runners of the hive-ci platform put CI_BUILDKIT_ENDPOINT=tcp://<host>:<port> into
+      # their environment: the address of a shared BuildKit with a persistent layer cache; GitHub runners don't have
+      # this variable. If the address is well-formed and BuildKit responds, it is "platform mode": this BuildKit builds
+      # the image (docker mode: builder remote in Set up Docker Buildx, host mode: builder hive-remote from this step),
+      # and the GHA cache (type=gha) is not used: from a runner outside GitHub's network exporting it is noticeably more
+      # expensive (benchmark 2026-11-30: 50 s versus 6 s on a GitHub runner), and the shared BuildKit keeps the layers
+      # itself. Platform mode does not touch the registry cache (input registry_cache). If the variable is absent, the
+      # address is not of the form tcp://host:port, or BuildKit did not respond, the buildkit output is empty (with the
+      # variable set, there is a warning in the summary), and the build goes exactly as before: builder
+      # docker-container on the runner and the GHA cache. The platform is an optimization, not a condition for the
+      # rollout: an unavailable shared BuildKit costs speed, not the rollout.
       - name: Detect platform BuildKit
         id: platform
         continue-on-error: true
@@ -324,9 +333,9 @@ jobs:
             echo "::warning::CI_BUILDKIT_ENDPOINT=$(printf '%q' "${ep:0:100}") не вида tcp://хост:порт — общий BuildKit не используется, сборка как обычно (builder docker-container и кэш GHA)"
             exit 0
           fi
-          # create только записывает builder в локальное хранилище buildx (на молчащий адрес он ждёт свои 20 с, но не падает), а
-          # связь с BuildKit проверяет inspect --bootstrap: он повторяет соединение, пока timeout его не оборвёт. Сразу после
-          # старта пода адрес BuildKit может ответить не с первой секунды — это тоже укладывается в ожидание bootstrap.
+          # create only records the builder in the local buildx store (on a silent address it waits its 20 s but does not
+          # fail), while inspect --bootstrap checks the connection to BuildKit: it retries until timeout cuts it off. Right
+          # after pod startup the BuildKit address may not respond from the first second; the bootstrap wait covers that too.
           if ! out=$(timeout -k 5 30 docker buildx create --name hive-remote --driver remote "$ep" 2>&1 \
             && timeout -k 5 20 docker buildx inspect --bootstrap hive-remote 2>&1); then
             echo "$out"
@@ -338,13 +347,15 @@ jobs:
           echo "режим платформы: образ собирает общий BuildKit ${ep}"
           echo "buildkit=${ep}" >> "$GITHUB_OUTPUT"
 
-      # Зеркало git платформы hive-ci. CI_GIT_MIRROR — соглашение раннера, как CI_BUILDKIT_ENDPOINT. Скрипт платформы
-      # докачивает в общее зеркало на /cache только новые коммиты и печатает его адрес, если коммит выкатки там есть. Тогда
-      # checkout ниже берёт объекты с локального диска (insteadOf в окружении шага), а не с github.com, где примерно каждое
-      # четвёртое соединение хайва идёт на десятки КБ/с (замер 30.11.2026: такой checkout висел до таймаута job).
-      # Скрипта нет (раннер GitHub) или коммита нет — адрес пуст, и checkout идёт на GitHub как раньше. Адрес origin в
-      # рабочем каталоге в любом случае остаётся GitHub. Тот же шаг стоит перед checkout в deploy и sentry-finalize.
-      # С сабмодулями зеркало не берём: относительный адрес сабмодуля (../x.git) отсчитался бы от адреса зеркала.
+      # Git mirror of the hive-ci platform. CI_GIT_MIRROR is a runner convention, like CI_BUILDKIT_ENDPOINT. The
+      # platform script fetches only new commits into the shared mirror on /cache and prints its address if the rollout
+      # commit is there. Then the checkout below takes objects from the local disk (insteadOf in the step environment)
+      # instead of github.com, where roughly every fourth connection from hive runs at tens of KB/s (measured
+      # 30.11.2026: such a checkout hung until the job timeout).
+      # No script (GitHub runner) or no commit: the address is empty, and checkout goes to GitHub as before. The origin
+      # address in the working directory stays GitHub in any case. The same step precedes checkout in deploy and
+      # sentry-finalize.
+      # With submodules the mirror is not used: a relative submodule URL (../x.git) would resolve from the mirror's URL.
       - name: Git mirror (hive)
         id: git_mirror
         if: ${{ !inputs.with_submodules }}
@@ -365,8 +376,8 @@ jobs:
         with:
           submodules: ${{ inputs.with_submodules }}
           fetch-depth: 1
-          # GIT_TOKEN нужен только для сабмодулей в чужих приватных репо; без него — откат на
-          # встроенный GITHUB_TOKEN, которого достаточно для checkout своего (даже приватного) репо.
+          # GIT_TOKEN is needed only for submodules in other private repos; without it, fall back to the
+          # built-in GITHUB_TOKEN, which is enough to check out your own (even private) repo.
           token: ${{ secrets.GIT_TOKEN || github.token }}
 
       - name: Validate host build prerequisites
@@ -395,9 +406,10 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
         continue-on-error: true
 
-      # Режим платформы (шаг Detect platform BuildKit): builder remote на общий BuildKit платформы вместо docker-container на
-      # раннере — BuildKit уже запущен и держит кэш слоёв, его образ не тянется и контейнер не стартует. Без режима платформы
-      # входы прежние: driver docker-container (значение по умолчанию действия) и пустой endpoint.
+      # Platform mode (step Detect platform BuildKit): builder remote on the platform's shared BuildKit instead of
+      # docker-container on the runner: BuildKit is already running and keeps the layer cache, its image is not pulled
+      # and no container is started. Without platform mode the inputs are as before: driver docker-container (the
+      # action's default) and an empty endpoint.
       - name: Set up Docker Buildx
         if: inputs.build_mode != 'host'
         uses: docker/setup-buildx-action@v4.4.1
@@ -405,10 +417,11 @@ jobs:
           driver: ${{ steps.platform.outputs.buildkit != '' && 'remote' || 'docker-container' }}
           endpoint: ${{ steps.platform.outputs.buildkit }}
 
-      # Отпечаток входов образа (opt-in: inputs_hash_script) — на том же checkout и по тому же Dockerfile, что пойдут в
-      # сборку ниже. Отпечаток — оптимизация, а не условие выкатки: Bun не поставился, скрипт отказал или не уложился в
-      # потолок — выход пуст, шаг reuse пропускается, и образ собирается как обычно, без метки: ошибка стоит лишней
-      # сборки, а не пропущенной выкатки. При force_rebuild отпечаток тоже считается — он уходит меткой в новую сборку.
+      # Hash of the image inputs (opt-in: inputs_hash_script), on the same checkout and from the same Dockerfile that
+      # go into the build below. The hash is an optimization, not a condition for the rollout: if Bun failed to
+      # install, or the script failed or exceeded the time limit, the output is empty, the reuse step is skipped, and
+      # the image is built as usual, without the label: an error costs an extra build, not a missed rollout. With
+      # force_rebuild the hash is computed too: it goes as a label into the new build.
       - name: Set up Bun (inputs hash)
         if: inputs.inputs_hash_script != '' && inputs.build_mode != 'host'
         continue-on-error: true
@@ -420,20 +433,20 @@ jobs:
         id: inputs_hash
         if: inputs.inputs_hash_script != '' && inputs.build_mode != 'host'
         continue-on-error: true
-        # Повисший реестр в пробной установке не держит выкатку (у скрипта ai.pushka.biz свой потолок — 3 минуты).
+        # A hung registry in the trial install doesn't hold up the rollout (ai.pushka.biz script's own limit is 3 min).
         timeout-minutes: 4
         env:
           SCRIPT: ${{ inputs.inputs_hash_script }}
           DOCKERFILE: ${{ inputs.dockerfile }}
           CONTEXT: ${{ inputs.docker_context }}
           FORCE_REBUILD: ${{ inputs.force_rebuild }}
-          # Контекст github в reusable workflow принадлежит вызывающему (документация GitHub, «Reuse workflows»):
-          # workflow_ref — <владелец>/<репо>/<путь его workflow>@<ref>.
+          # The github context in a reusable workflow belongs to the caller (GitHub docs, "Reuse workflows"):
+          # workflow_ref is <owner>/<repo>/<path of its workflow>@<ref>.
           CALLER_REF: ${{ github.workflow_ref }}
         run: |
-          # Вызов шаблона в workflow вызывающего (пин, входы) — тоже вход сборки: правка входа шаблона меняет образ.
-          # Workflow не найден или скрипт его не принял — отпечаток без него: менее точный (правка вызова шаблона
-          # образ тогда не пересоберёт), но переиспользование работает.
+          # The template call in the caller's workflow (pin, inputs) is a build input too: editing a template input changes
+          # the image. If the workflow is not found or the script did not accept it, the hash is computed without it: less
+          # accurate (an edit to the template call will not rebuild the image then), but reuse works.
           caller="${CALLER_REF#"${GITHUB_REPOSITORY}/"}"
           caller="${caller%%@*}"
           args=(--dockerfile "$DOCKERFILE" --context "$CONTEXT")
@@ -461,11 +474,11 @@ jobs:
           fi
           echo "hash=${hash}" >> "$GITHUB_OUTPUT"
 
-      # Тот же отпечаток входов, что у образа под :deployed, — образ уже собран и работает: сборку пропускаем и
-      # выкатываем его digest. Любая неудача чтения (нет :deployed, нет метки, реестр не ответил) — обычная сборка:
-      # ошибка здесь стоит лишней пересборки, а не пропущенной выкатки. :latest перевешивается на тот же digest
-      # (копия манифеста в реестре, без слоёв): по нему дорожки синхронизируют образ с продом. При force_rebuild шаг
-      # пропускается: образ собирается заново при любом отпечатке.
+      # Same inputs hash as the image under :deployed has means the image is already built and running: we skip the
+      # build and roll out its digest. Any read failure (no :deployed, no label, the registry did not answer) means a
+      # normal build: an error here costs an extra rebuild, not a missed rollout. :latest is retagged to the same
+      # digest (a manifest copy in the registry, no layers): lanes sync the image with production by it. With
+      # force_rebuild the step is skipped: the image is built anew whatever the hash.
       - name: Reuse deployed image (inputs hash)
         id: reuse
         if: inputs.build_mode != 'host' && inputs.force_rebuild != true && steps.inputs_hash.outputs.hash != ''
@@ -474,13 +487,13 @@ jobs:
           WANT: ${{ steps.inputs_hash.outputs.hash }}
           BUILD_ARGS: ${{ secrets.BUILD_ARGS }}
         run: |
-          # BUILD_ARGS идут в сборку, но в отпечаток входов НЕ входят: при непустых значениях образ не переиспользуем.
+          # BUILD_ARGS go into the build but are NOT part of the inputs hash: with non-empty values we don't reuse the image.
           if [[ -n "$BUILD_ARGS" ]]; then
             echo "::notice::BUILD_ARGS заданы — их значения в отпечаток не входят, собираю образ"
             exit 0
           fi
-          # Digest и образ читаем ОДИН раз по digest: два запроса к изменяемому тегу :deployed могли бы разойтись
-          # (между ними тег перевешивает другая группа очереди), а stderr buildx не должен мешать разбору JSON.
+          # We read the digest and the image ONCE by digest: two queries to the mutable :deployed tag could diverge
+          # (another queue group retags it between them), and buildx stderr must not break JSON parsing.
           if ! digest=$(docker buildx imagetools inspect "${REF}:deployed" --format '{{json .Manifest}}' 2>/tmp/reuse.err | jq -er '.digest'); then
             echo "::notice::digest :deployed не прочитан — собираю образ: $(head -c 200 /tmp/reuse.err)"
             exit 0
@@ -493,12 +506,13 @@ jobs:
             echo "::notice::${digest} не прочитан — собираю образ: $(head -c 200 /tmp/reuse.err)"
             exit 0
           fi
-          # Метка ищется на любой глубине вывода imagetools: форма этого вывода менялась между версиями buildx
-          # (конфигурация образа прямо в .Image, карта по платформам, .single), и жёсткий путь .config.Labels дал бы
-          # have="" всегда — reuse молча выключился бы, а выкатки шли бы как раньше. Нет метки — "" (обычная сборка).
+          # The label is searched for at any depth of the imagetools output: the shape of that output has changed between
+          # buildx versions (image config right in .Image, a map by platform, .single), and a hard-coded .config.Labels
+          # path would always give have="" — reuse would silently switch off, and rollouts would go on as before.
+          # No label — "" (normal build).
           have=$(jq -r '[.. | objects | .["deploy.inputs-hash"]? // empty] | first // ""' <<<"$image" 2>/dev/null || true)
-          # Метка берётся с ТОГО ЖЕ digest, который выкатывается: так переиспользование не может взять образ,
-          # которого в кластере нет.
+          # The label is taken from the SAME digest that is rolled out: this way reuse cannot take an image
+          # that is not in the cluster.
           if [[ "$have" != "$WANT" ]]; then
             echo "отпечаток входов изменился (было ${have:-нет метки}, стало ${WANT}) — собираю образ"
             exit 0
@@ -510,11 +524,12 @@ jobs:
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
           echo "hit=true" >> "$GITHUB_OUTPUT"
 
-      # host-режим: builder создаётся мгновенно, а его буст (pull buildkit-образа +
-      # старт контейнера, ~8-9s) идёт в фоне параллельно с bun install / build:host.
-      # build-push-action подхватит текущий builder; если буст ещё идёт — дождётся.
-      # Режим платформы (шаг Detect platform BuildKit): builder remote hive-remote уже создан и проверен тем шагом — берём его
-      # как текущий: образ buildkit не тянется, контейнер не стартует, буст в фоне не нужен.
+      # host mode: the builder is created instantly, and its boot (pull of the buildkit image +
+      # container start, ~8-9s) runs in the background in parallel with bun install / build:host.
+      # build-push-action picks up the current builder; if the boot is still running, it waits.
+      # Platform mode (step Detect platform BuildKit): the remote builder hive-remote is already created and checked
+      # by that step — we make it the current one: no buildkit image is pulled, no container starts, no background
+      # boot is needed.
       - name: Prepare buildx in background (host)
         if: inputs.build_mode == 'host'
         env:
@@ -527,11 +542,11 @@ jobs:
             nohup docker buildx inspect --bootstrap > /dev/null 2>&1 &
           fi
 
-      # Метка отпечатка входов образа: по ней следующая выкатка узнаёт, что образ можно не пересобирать (шаг reuse);
-      # ставится и при force_rebuild. Без отпечатка (inputs_hash_script не задан или отпечаток не посчитан) выход ПУСТ, и
-      # образ получает ровно те же метки, что и раньше: чужие проекты на @master ничего не замечают. Метка идёт через
-      # inputs metadata-action отдельной строкой, а не дописывается к его выводу: пустая строка метки («Invalid label ''»)
-      # уронила бы сборку всем, у кого отпечатка нет.
+      # Label with the image inputs hash: by it the next rollout learns that the image need not be rebuilt (reuse
+      # step); it is set with force_rebuild too. Without a hash (inputs_hash_script not set or the hash not computed)
+      # the output is EMPTY, and the image gets exactly the same labels as before: other projects on @master notice
+      # nothing. The label goes through the metadata-action inputs as a separate line rather than being appended to
+      # its output: an empty label line («Invalid label ''») would break the build for everyone who has no hash.
       - name: Метка отпечатка входов
         id: extra_label
         env:
@@ -553,15 +568,15 @@ jobs:
       - name: Export Docker tag safely
         id: export_tag
         run: |
-          # Устанавливаем тег "latest" принудительно
+          # Force the "latest" tag
           echo "tag=latest" >> $GITHUB_OUTPUT
           echo "Using tag: latest"
 
-      # Пуш в реестр — единственный шаг, который штатно рвётся не по нашей вине: реестр может
-      # оборвать сессию блоб-аплоада (zot до 2026-08 резал ЛЮБОЙ запрос дольше 60s дефолтным
-      # http.readTimeout и удалял .uploads/ — клиент получал blob upload unknown; DOCR отдаёт то
-      # же на своих сбоях). buildx ретраев не делает. Поэтому: попытка + повтор по её провалу.
-      # Слои уже в кэше, повтор стоит секунды. Цена — настоящий сбой сборки прогоняется дважды.
+      # The push to the registry is the only step that routinely breaks through no fault of ours: the registry may
+      # drop the blob upload session (until 2026-08 zot cut off ANY request longer than 60s with the default
+      # http.readTimeout and deleted .uploads/ — the client got blob upload unknown; DOCR returns the same
+      # on its own failures). buildx does no retries. Hence: an attempt + a retry if it fails.
+      # The layers are already cached, a retry costs seconds. The price is that a real build failure runs twice.
       - name: Build and push Docker image
         id: push_docker
         if: inputs.build_mode != 'host' && steps.reuse.outputs.hit != 'true'
@@ -572,23 +587,25 @@ jobs:
           file: ${{ inputs.dockerfile }}
           push: true
           tags: ${{ secrets.REGISTRY_NAME }}/${{ github.repository }}${{ inputs.image_suffix }}:latest
-          # Метка отпечатка входов: по ней следующая выкатка узнаёт, что образ можно не пересобирать (шаг reuse).
+          # Inputs hash label: by it the next rollout learns that the image need not be rebuilt (reuse step).
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             ${{ secrets.BUILD_ARGS }}
             SENTRY_RELEASE=${{ github.sha }}
           secrets: |
             ${{ secrets.BUILD_SECRETS }}
-          # Scope на приложение: без него все сервисы монорепо пишут в один кэш GHA (`buildkit`) и
-          # затирают друг другу индекс — omp-chat ai.pushka.biz попадал в кэш в 2 сборках из 6.
-          # Замер 01.10: шаг сборки с попаданием 53–62 с, с промахом 297–309 с — держит его пуш
-          # ~1 ГБ пересобранных слоёв (148 с), экспорт кэша (104–116 с) идёт параллельно пушу и
-          # кончается раньше. Откат 0735fcb касался упаковки build_mode=host, этот шаг он снял заодно.
-          # registry_cache: тот же кэш ещё и в реестре, тегом <образ>:buildcache, — его читают сборки вне CI. Без входа
-          # строка пуста, и build-push-action пустые строки списка пропускает: кэш только GHA, как раньше.
-          # Режим платформы (шаг Detect platform BuildKit): общий BuildKit держит кэш слоёв сам, а выгрузка кэша GHA с раннера
-          # вне сети GitHub дороже сборки, поэтому строки type=gha пусты (пустые строки списка build-push-action пропускает).
-          # Без режима платформы строки type=gha те же, что и раньше.
+          # Scope per app: without it all monorepo services write to one GHA cache (`buildkit`) and
+          # overwrite each other's index — omp-chat ai.pushka.biz hit the cache in 2 builds out of 6.
+          # Measured 01.10: the build step takes 53–62 s on a hit, 297–309 s on a miss — its duration is set by the push
+          # of ~1 GB of rebuilt layers (148 s), the cache export (104–116 s) runs in parallel with the push and
+          # ends earlier. The 0735fcb revert concerned build_mode=host packaging, it removed this step along the way.
+          # registry_cache: the same cache also in the registry, under the tag <image>:buildcache — builds outside CI read
+          # it. Without the input the line is empty, and build-push-action skips empty list lines: GHA cache only, as
+          # before.
+          # Platform mode (step Detect platform BuildKit): the shared BuildKit keeps the layer cache itself, and exporting
+          # the GHA cache from a runner outside the GitHub network costs more than the build, so the type=gha lines are
+          # empty (build-push-action skips empty list lines).
+          # Without platform mode the type=gha lines are the same as before.
           cache-from: |
             ${{ steps.platform.outputs.buildkit == '' && format('type=gha,scope={0}', inputs.app_name) || '' }}
             ${{ inputs.registry_cache && format('type=registry,ref={0}/{1}{2}:buildcache', secrets.REGISTRY_NAME, github.repository, inputs.image_suffix) || '' }}
@@ -611,7 +628,7 @@ jobs:
             SENTRY_RELEASE=${{ github.sha }}
           secrets: |
             ${{ secrets.BUILD_SECRETS }}
-          # Кэш — как в первой попытке: строки type=gha только вне режима платформы.
+          # Cache as in the first attempt: type=gha lines only outside platform mode.
           cache-from: |
             ${{ steps.platform.outputs.buildkit == '' && format('type=gha,scope={0}', inputs.app_name) || '' }}
             ${{ inputs.registry_cache && format('type=registry,ref={0}/{1}{2}:buildcache', secrets.REGISTRY_NAME, github.repository, inputs.image_suffix) || '' }}
@@ -619,7 +636,7 @@ jobs:
             ${{ steps.platform.outputs.buildkit == '' && format('type=gha,mode={0},scope={1}', inputs.cache_mode, inputs.app_name) || '' }}
             ${{ inputs.registry_cache && format('type=registry,ref={0}/{1}{2}:buildcache,mode={3},image-manifest=true,oci-mediatypes=true', secrets.REGISTRY_NAME, github.repository, inputs.image_suffix, inputs.cache_mode) || '' }}
 
-      # === build_mode: host — build приложения на раннере, docker только пакует .output ===
+      # === build_mode: host — the app is built on the runner, docker only packages .output ===
       - name: Set up Bun
         if: inputs.build_mode == 'host'
         uses: oven-sh/setup-bun@v2.2.0
@@ -630,10 +647,10 @@ jobs:
         if: inputs.build_mode == 'host'
         run: bun install --frozen-lockfile --ignore-scripts
 
-      # Инкрементальный кэш Nuxt (experimental.buildCache). Восстанавливаем ПОСЛЕ install:
-      # кэш лежит внутри node_modules. Бенч mailer 2026-07: билд 36s → 22s, restore 1s
-      # (кэш 12MB — на порядок меньше docker-слоёв, потому и окупается). Ключ включает
-      # лок-файл: смена зависимостей инвалидирует кэш (Nuxt всё равно пересобрал бы всё).
+      # Nuxt incremental cache (experimental.buildCache). Restored AFTER install:
+      # the cache is kept inside node_modules. Bench mailer 2026-07: build 36s → 22s, restore 1s
+      # (the cache is 12MB, an order of magnitude smaller than docker layers, which is why it pays off). The key
+      # includes the lock file: a dependency change invalidates the cache (Nuxt would rebuild everything anyway).
       - name: Restore Nuxt build cache (host)
         if: inputs.build_mode == 'host' && inputs.build_cache
         uses: actions/cache@v6.1.0
@@ -644,10 +661,11 @@ jobs:
             nuxt-buildcache-${{ hashFiles('bun.lock') }}-
             nuxt-buildcache-
 
-      # SENTRY_DEFERRED_UPLOAD_FILE — путь манифеста отложенной загрузки карт Sentry (@mttzzz/nuxt-sentry ≥ 0.19.0): модуль
-      # не грузит карты внутри сборки, а по окончании клиентской сборки Vite пишет манифест и запускает загрузчик отдельным
-      # процессом; дожидается его шаг «Wait for Sentry source map upload (host)» в конце job. Модуль старше 0.19.0 и проекты
-      # без него переменную не читают: карты грузятся как раньше, внутри сборки.
+      # SENTRY_DEFERRED_UPLOAD_FILE is the path of the manifest for deferred Sentry map upload
+      # (@mttzzz/nuxt-sentry ≥ 0.19.0): the module does not upload maps inside the build; when the Vite client
+      # build finishes, it writes the manifest and starts the uploader as a separate process; the step
+      # «Wait for Sentry source map upload (host)» at the end of the job waits for it. Modules older than 0.19.0
+      # and projects without the module do not read the variable: maps are uploaded as before, inside the build.
       - name: Build application (host)
         if: inputs.build_mode == 'host'
         env:
@@ -656,18 +674,19 @@ jobs:
           SENTRY_DEFERRED_UPLOAD_FILE: ${{ runner.temp }}/sentry-deferred-upload.json
           BUILD_ARGS: ${{ secrets.BUILD_ARGS }}
         run: |
-          # BUILD_ARGS (VAR=val построчно) — те же пары, что в docker-режиме уходят
-          # build-args'ами; здесь становятся env процесса сборки (в пределах шага).
+          # BUILD_ARGS (VAR=val, one per line) are the same pairs that go as build-args in docker mode;
+          # here they become env of the build process (within this step).
           while IFS= read -r line; do
             [[ -z "${line// }" ]] && continue
             export "${line?}"
           done <<< "$BUILD_ARGS"
           bun run build:host
 
-      # Пуш ТОЛЬКО через container-driver buildkit (Prepare buildx выше): движковый
-      # пушер dockerd (docker push и buildx на default-builder) DOCR отвергает
-      # с manifest invalid независимо от формата манифеста — проверено бенчем.
-      # Режим платформы: пушит общий BuildKit (builder remote) — это тоже собственный пушер BuildKit, не движковый.
+      # Push ONLY through the container-driver buildkit (Prepare buildx above): DOCR rejects the dockerd engine
+      # pusher (docker push and buildx on the default builder)
+      # with manifest invalid regardless of the manifest format — verified by a benchmark.
+      # Platform mode: the shared BuildKit pushes (builder remote) — this is also BuildKit's own pusher,
+      # not the engine one.
       - name: Package and push image (host)
         id: push_host
         if: inputs.build_mode == 'host'
@@ -680,8 +699,8 @@ jobs:
           tags: ${{ secrets.REGISTRY_NAME }}/${{ github.repository }}${{ inputs.image_suffix }}:latest
           labels: ${{ steps.meta.outputs.labels }}
 
-      # Здесь повтор дёшев вдвойне: bun-сборка уже прошла отдельным шагом выше, docker только
-      # пакует готовый .output — ретраится ровно упаковка и заливка слоёв.
+      # A retry is doubly cheap here: the bun build already ran as a separate step above, docker only
+      # packages the finished .output — exactly the packaging and layer upload are retried.
       - name: Package and push image (host, retry)
         id: push_host_retry
         if: inputs.build_mode == 'host' && steps.push_host.outcome == 'failure'
@@ -693,11 +712,11 @@ jobs:
           tags: ${{ secrets.REGISTRY_NAME }}/${{ github.repository }}${{ inputs.image_suffix }}:latest
           labels: ${{ steps.meta.outputs.labels }}
 
-      # Публикация immutable-ассетов ПОСЛЕДНИМ шагом build-job: deploy-job needs build-docker,
-      # поэтому падение заливки = красный деплой ДО helm — поды не получат трафик, пока чанков
-      # их билда нет в бакете (ordering-инвариант). Полный blind PUT всегда (НЕ delta): повторная
-      # заливка неизменных чанков — это mark для GC-sweep'а (LastModified живых файлов свежий).
-      # cwd=.output: publish-assets.ts читает ./public относительно cwd (как в старом pod-старте).
+      # Publishing immutable assets is the LAST step of the build job: the deploy job needs build-docker,
+      # so a failed upload = a red deploy BEFORE helm — pods get no traffic while the chunks
+      # of their build are not in the bucket (ordering invariant). Always a full blind PUT (NOT a delta):
+      # re-uploading unchanged chunks is the mark for the GC sweep (LastModified of live files stays fresh).
+      # cwd=.output: publish-assets.ts reads ./public relative to cwd (as in the old pod startup).
       - name: Publish build assets to CDN (host)
         if: inputs.build_mode == 'host' && inputs.publish_assets_cdn
         working-directory: .output
@@ -709,15 +728,17 @@ jobs:
           PUBLISH_CONCURRENCY: '32'
         run: bun ../scripts/publish-assets.ts
 
-      # Отложенная загрузка карт Sentry (см. SENTRY_DEFERRED_UPLOAD_FILE у шага сборки). Загрузчик стартует по окончании
-      # клиентской сборки Vite и работает параллельно со сборкой Nitro, упаковкой образа и заливкой CDN, поэтому обычно к
-      # этому шагу он уже закончил. Ждём его здесь, до helm: карты релиза должны лежать в Sentry раньше, чем поды получат
-      # трафик (события, пришедшие до карт, Sentry не пересимволизирует). Процесс раннер убьёт в конце job, отдельной job
-      # загрузку не вынести: под раннера hive-ci живёт одну job.
-      # Файлы рядом с манифестом пишет модуль: .pid — оболочка-обёртка (лидер своей группы процессов), .exit — код выхода
-      # загрузчика, .log — его вывод. Сбой и таймаут — предупреждение, не красный деплой: и раньше ошибка загрузки внутри
-      # сборки её не роняла. Таймаут 300 s — срок, за который CLI Sentry сам бросает ожидание сборки бандла.
-      # Манифеста нет (модуль старше 0.19.0, нет SENTRY_AUTH_TOKEN, не Nuxt) — шаг ничего не делает.
+      # Deferred Sentry map upload (see SENTRY_DEFERRED_UPLOAD_FILE at the build step). The uploader starts when
+      # the Vite client build finishes and runs in parallel with the Nitro build, image packaging and CDN upload,
+      # so it has usually finished by this step. We wait for it here, before helm: the release maps must be in
+      # Sentry before the pods get traffic (Sentry does not re-symbolicate events that arrived before the maps).
+      # The runner kills the process at the end of the job, and the upload cannot be moved to a separate job:
+      # a hive-ci runner lives for one job.
+      # The module writes the files next to the manifest: .pid is the wrapper shell (leader of its process group),
+      # .exit is the uploader's exit code, .log is its output. A failure or timeout is a warning, not a red deploy:
+      # before, an upload error inside the build did not fail it either. The 300 s timeout is the time after which
+      # the Sentry CLI itself stops waiting for bundle assembly.
+      # No manifest (module older than 0.19.0, no SENTRY_AUTH_TOKEN, not Nuxt) — the step does nothing.
       - name: Wait for Sentry source map upload (host)
         if: inputs.build_mode == 'host'
         env:
@@ -746,10 +767,11 @@ jobs:
             echo "::warning::Загрузчик sourcemap'ов Sentry завершился, не оставив кода выхода: клиентские ошибки этого релиза могут прийти без исходников. Журнал — в группе выше; карты загрузит повторный прогон выкатки."
           fi
 
-  # Проверка кластера и якорь отката идут ПАРАЛЛЕЛЬНО со сборкой Docker образа. Учётные данные кластера и реестра между job НЕ
-  # передаются артефактом: артефакты workflow видны всем, кто видит репозиторий, а в публичном репозитории-потребителе — любому
-  # вошедшему в GitHub. Каждый job, которому нужен кластер или реестр, входит сам из секретов: prepare-k8s — для kubectl
-  # (namespace, якорь отката), deploy — для helm и kubectl выкатки.
+  # The cluster check and the rollback anchor run IN PARALLEL with the Docker image build. Cluster and registry
+  # credentials are NOT passed between jobs as an artifact: workflow artifacts are visible to everyone who can
+  # see the repository, and in a public consumer repository to anyone signed in to GitHub. Every job that needs
+  # the cluster or the registry logs in itself from secrets: prepare-k8s for kubectl
+  # (namespace, rollback anchor), deploy for the rollout's helm and kubectl.
   prepare-k8s:
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     outputs:
@@ -762,7 +784,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$HOME/.kube"
 
-          # Получаем cluster ID
+          # Get the cluster ID
           CLUSTER_ID=$(curl -sS --fail --retry 3 --max-time 30 \
             -H "Authorization: Bearer ${DO_TOKEN}" \
             -H "Content-Type: application/json" \
@@ -773,7 +795,7 @@ jobs:
           fi
           echo "Cluster ID: $CLUSTER_ID"
 
-          # Получаем kubeconfig с токеном (expiry 1 час = 3600 сек)
+          # Get a kubeconfig with a token (expiry 1 hour = 3600 sec)
           curl -sS --fail --retry 3 --max-time 30 \
             -H "Authorization: Bearer ${DO_TOKEN}" \
             -H "Content-Type: application/json" \
@@ -784,8 +806,9 @@ jobs:
           echo "Kubeconfig downloaded successfully"
           kubectl cluster-info
 
-      # Namespace релиза (вход namespace): контекст kubeconfig получает его здесь, до якоря отката, — тогда kubectl этого job
-      # работает в нём без флага в каждой команде. Job deploy выписывает себе свой kubeconfig и ставит этот namespace сам.
+      # Release namespace (the namespace input): the kubeconfig context gets it here, before the rollback anchor,
+      # so this job's kubectl works in it without a flag in every command. The deploy job issues its own kubeconfig
+      # and sets this namespace itself.
       - name: Set release namespace
         if: ${{ inputs.namespace != '' }}
         env:
@@ -846,17 +869,19 @@ jobs:
           echo "$BASE_PARAMS" >> $GITHUB_OUTPUT
           echo "EOF" >> $GITHUB_OUTPUT
 
-      # Якорь отката (opt-in: helm_atomic). Сборка (job build-docker) перевесит :latest на новый digest ДО вердикта
-      # helm, а прод тем временем работает на прежнем digest, который под держит по `@sha256` (imagePullPolicy:
-      # Always — каждый запуск контейнера спрашивает реестр). zot (gc: true, gcDelay: 1h, retention не задан)
-      # удаляет манифесты без тега, поэтому после отката helm (или упавшей выкатки) прежний digest терял бы
-      # единственный тег и через 1–25 часов исчезал: рестарт, скейл или выселение пода давали бы ImagePullBackOff.
-      # Тег :deployed ставит job deploy после УСПЕШНОГО helm upgrade. Здесь — один раз, для первой сборки образа
-      # с helm_atomic, у которого :deployed ещё нет: на digest, который РЕАЛЬНО крутится в кластере (образ контейнера
-      # приложения в Deployment, а при деплое «по :latest» — imageID контейнера в поде), а не на :latest: тот мог
-      # уехать вперёд, если прошлый деплой упал или был отменён. Порядок относительно сборки не важен: digest
-      # берётся из кластера, а zot держит безтеговые манифесты ещё gcDelay. Сбой реестра отличается от «тега нет»:
-      # на сбое (после трёх попыток) шаг красный, а не молча переставляет якорь.
+      # Rollback anchor (opt-in: helm_atomic). The build (job build-docker) moves :latest to the new digest BEFORE
+      # helm's verdict, while production keeps running on the previous digest, which the pod pins by `@sha256`
+      # (imagePullPolicy: Always — every container start asks the registry). zot (gc: true, gcDelay: 1h, retention
+      # not set) deletes untagged manifests, so after a helm rollback (or a failed rollout) the previous digest
+      # would lose its only tag and disappear within 1–25 hours: a pod restart, scale-up or eviction would give
+      # ImagePullBackOff.
+      # The deploy job sets the :deployed tag after a SUCCESSFUL helm upgrade. Here it is set once, for the first
+      # image build with helm_atomic, which has no :deployed yet: on the digest that is ACTUALLY running in the
+      # cluster (the image of the app container in the Deployment, or for a deploy "by :latest" the imageID of the
+      # container in the pod), not on :latest: that one could have moved ahead if the previous deploy failed or was
+      # cancelled. The order relative to the build does not matter: the digest is taken from the cluster, and zot
+      # keeps untagged manifests for another gcDelay. A registry failure is distinct from "no such tag":
+      # on a failure (after three attempts) the step goes red instead of silently moving the anchor.
       - name: Login to Container Registry (якорь отката)
         if: ${{ inputs.helm_atomic }}
         uses: docker/login-action@v4.8.0
@@ -871,8 +896,9 @@ jobs:
           REPO_REF: ${{ secrets.REGISTRY_NAME }}/${{ github.repository }}${{ inputs.image_suffix }}
           APP_NAME: ${{ inputs.app_name }}
         run: |
-          # Проверка манифеста с повтором: единичный сбой реестра или сети не должен красить prepare-k8s.
-          # 0 — манифест есть, 1 — реестр ответил «нет такого», 2 — реестр не ответил за три попытки.
+          # Manifest check with retry: a one-off registry or network failure must not turn prepare-k8s red.
+          # 0 — the manifest exists, 1 — the registry answered "no such manifest", 2 — the registry did not answer
+          # in three attempts.
           probe() {
             local out attempt
             for attempt in 1 2 3; do
@@ -898,12 +924,12 @@ jobs:
             exit 1
           fi
 
-          # Что реально крутится в кластере. helm ставит образ по @sha256; деплой «по :latest» (digest пуст) задаёт
-          # его тегом — тогда digest берём из imageID работающего пода. Контейнер приложения выбирается ПО ИМЕНИ (чарт
-          # app называет его app.name, как и Deployment): kubelet отдаёт containerStatuses отсортированными по имени, а
-          # не в порядке spec, поэтому у пода с сайдкаром (app.sidecars) [0] — чужой контейнер. Ошибка kubectl (в
-          # отличие от «Deployment нет») роняет шаг: молча пропустить якорь при недоступном API значило бы вернуть
-          # риск, ради которого он есть.
+          # What is actually running in the cluster. helm sets the image by @sha256; a deploy "by :latest" (digest
+          # empty) sets it by tag, and then the digest is taken from the imageID of a running pod. The application
+          # container is selected BY NAME (the app chart names it app.name, same as the Deployment): kubelet returns
+          # containerStatuses sorted by name, not in spec order, so in a pod with a sidecar (app.sidecars) [0] is the
+          # wrong container. A kubectl error (unlike "no Deployment") fails the step: silently skipping the anchor when
+          # the API is unavailable would bring back the risk it exists to prevent.
           IMAGE=$(kubectl get deployment "$APP_NAME" --ignore-not-found -o jsonpath="{.spec.template.spec.containers[?(@.name==\"${APP_NAME}\")].image}")
           DIGEST=$(grep -oE 'sha256:[0-9a-f]{64}$' <<< "$IMAGE" || true)
           if [[ -z "$DIGEST" && -n "$IMAGE" ]]; then
@@ -934,12 +960,13 @@ jobs:
           echo "::error::не удалось поставить якорь :deployed на ${DIGEST}"
           exit 1
 
-  # Deploy входит в кластер и в реестр чартов сам (учётные данные артефактом не передаются) и катит релиз.
+  # Deploy logs in to the cluster and the chart registry itself (no credentials are passed as an artifact) and
+  # rolls out the release.
   deploy:
     needs: [build-docker, prepare-k8s]
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     steps:
-      # Зеркало git платформы hive-ci — см. шаг Git mirror (hive) в build-docker.
+      # Git mirror of the hive-ci platform: see the Git mirror (hive) step in build-docker.
       - name: Git mirror (hive)
         id: git_mirror
         continue-on-error: true
@@ -950,7 +977,7 @@ jobs:
           url=$("$CI_GIT_MIRROR" "$GITHUB_REPOSITORY" "$GITHUB_SHA") || true
           if [[ -n "$url" ]]; then echo "url=$url" >> "$GITHUB_OUTPUT"; fi
 
-      # Checkout нужен для современного пути: deploy/values.yaml из репо приложения.
+      # Checkout is needed for the modern path: deploy/values.yaml from the application repo.
       - name: Checkout
         uses: actions/checkout@v7.0.1
         env:
@@ -958,10 +985,11 @@ jobs:
           GIT_CONFIG_KEY_0: url.${{ steps.git_mirror.outputs.url }}.insteadOf
           GIT_CONFIG_VALUE_0: https://github.com/${{ github.repository }}
 
-      # Кластер и реестр чартов — со своими учётными данными job, из секретов. Раньше prepare-k8s упаковывал kubeconfig и
-      # ~/.config/helm (после `helm registry login` там лежит логин и пароль реестра) в артефакт k8s-bundle, а deploy его
-      # скачивал: в публичном репозитории-потребителе артефакт доступен любому вошедшему в GitHub. Теперь
-      # артефактов с учётными данными нет, а срок kubeconfig (3600 с) начинается здесь, а не на старте сборки.
+      # Cluster and chart registry: with the job's own credentials, from secrets. Previously prepare-k8s packed
+      # kubeconfig and ~/.config/helm (after `helm registry login` it holds the registry login and password) into
+      # the k8s-bundle artifact, and deploy downloaded it: in a public consumer repository the artifact is
+      # available to anyone signed in to GitHub. Now there are no artifacts with credentials, and the kubeconfig
+      # lifetime (3600 s) starts here, not at the start of the build.
       - name: Get kubeconfig via API (no doctl needed)
         env:
           DO_TOKEN: ${{ secrets.DO_TOKEN }}
@@ -978,7 +1006,7 @@ jobs:
             exit 1
           fi
 
-          # Токен на 1 час (expiry 3600 сек): ожидание и откат helm (helm_timeout) укладываются в него.
+          # Token for 1 hour (expiry 3600 s): the helm wait and rollback (helm_timeout) fit within it.
           curl -sS --fail --retry 3 --max-time 30 \
             -H "Authorization: Bearer ${DO_TOKEN}" \
             -H "Content-Type: application/json" \
@@ -987,9 +1015,10 @@ jobs:
 
           chmod 600 "$HOME/.kube/config"
 
-      # Namespace релиза (вход namespace): prepare-k8s уже проверил, что он есть; здесь его же получает контекст kubeconfig этого
-      # job, и helm и kubectl выкатки работают в нём без флага в каждой команде. Без этого `helm upgrade -i` поставил бы
-      # релиз в namespace по умолчанию, поэтому несовпадение — ошибка.
+      # Release namespace (the namespace input): prepare-k8s has already checked that it exists; here the
+      # kubeconfig context of this job gets it, and the rollout's helm and kubectl work in it without a flag in
+      # every command. Without this `helm upgrade -i` would install the release into the default namespace, so a
+      # mismatch is an error.
       - name: Set release namespace
         if: ${{ inputs.namespace != '' }}
         env:
@@ -1004,7 +1033,7 @@ jobs:
           echo "namespace релиза: $have"
 
       - name: Login to OCI Registry (zot)
-        # Чарты — OCI-артефакты в zot; chartmuseum выведен из эксплуатации. Пароль — через stdin, а не в командной строке.
+        # Charts are OCI artifacts in zot; chartmuseum is decommissioned. The password goes via stdin, not on the command line.
         env:
           REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
           REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
@@ -1012,17 +1041,17 @@ jobs:
 
       - name: Deploy to Kubernetes with Helm
         run: |
-          # image-ref собираем ЗДЕСЬ: registry-хост (secrets.REGISTRY_NAME) доступен напрямую внутри
-          # deploy-job. Протащить его через caller params/outputs нельзя — GitHub зануляет любой
-          # output/param, содержащий ЗНАЧЕНИЕ secret, и helm_params уходит пустым (так ронялся прод).
+          # image-ref is assembled HERE: the registry host (secrets.REGISTRY_NAME) is available directly inside the
+          # deploy job. It cannot be passed through caller params/outputs: GitHub blanks any output/param that
+          # contains the VALUE of a secret, and helm_params arrives empty (this is how production used to be brought down).
           REPO_REF="${{ secrets.REGISTRY_NAME }}/${{ github.repository }}${{ inputs.image_suffix }}"
           DIGEST="${{ needs.build-docker.outputs.image_digest }}"
-          # Namespace выкатки — из контекста kubeconfig этого job (вход namespace, шаг Set release namespace выше).
+          # Rollout namespace: from this job's kubeconfig context (the namespace input, Set release namespace step above).
           echo "namespace: $(kubectl config view --minify -o jsonpath='{..namespace}' || true)"
 
-          # Основной путь: ссылка по digest. Спека пода меняется каждый деплой → роллаут
-          # стартует сам. Fallback на :latest + явный рестарт — если digest почему-то пуст
-          # (иначе получили бы битый image-ref и сломанный деплой).
+          # Main path: reference by digest. The pod spec changes on every deploy → the rollout
+          # starts by itself. Fallback to :latest + explicit restart if the digest is empty for some reason
+          # (otherwise we would get a broken image-ref and a broken deploy).
           if [[ -n "$DIGEST" ]]; then
             IMAGE_REF="${REPO_REF}@${DIGEST}"
             NEED_RESTART=""
@@ -1032,12 +1061,13 @@ jobs:
             NEED_RESTART="1"
           fi
 
-          # helm_atomic: ожидание готовности подов новой ревизии и откат при провале. Откат у Helm 3 — --atomic,
-          # у Helm 4 он переименован в --rollback-on-failure (--atomic там — устаревший алиас с предупреждением,
-          # а Helm 3 нового имени не знает), поэтому флаг выбирается по мажору helm на раннере: ubuntu-latest
-          # переезжает с Ubuntu 24.04 (Helm 3) на 26.04 (Helm 4) в ноябре 2026, встретятся оба. --wait указан
-          # явно: у Helm 4 голый --wait = стратегия watcher. Старые поды, получившие SIGTERM, ожидания не держат
-          # (readyReplicas считаются по новой ревизии), поэтому долгий дренаж деплой не задерживает.
+          # helm_atomic: wait for the pods of the new revision to be ready and roll back on failure. In Helm 3 the
+          # rollback is --atomic; Helm 4 renamed it to --rollback-on-failure (--atomic there is a deprecated alias with
+          # a warning, and Helm 3 does not know the new name), so the flag is chosen by the helm major version on the
+          # runner: ubuntu-latest moves from Ubuntu 24.04 (Helm 3) to 26.04 (Helm 4) in November 2026, both will occur.
+          # --wait is given explicitly: in Helm 4 a bare --wait = the watcher strategy. Old pods that have received
+          # SIGTERM do not hold up the wait (readyReplicas are counted on the new revision), so a long drain does not
+          # delay the deploy.
           HELM_WAIT=()
           if [[ "${{ inputs.helm_atomic }}" == "true" ]]; then
             HELM_MAJOR=$(helm version --template '{{.Version}}' | sed -E 's/^v?([0-9]+)\..*/\1/')
@@ -1047,19 +1077,20 @@ jobs:
           fi
 
           VALUES_FILE="deploy/values${{ inputs.image_suffix }}.yaml"
-          # --history-max 3: Helm хранит каждую ревизию релиза секретом (по умолчанию 10 на релиз). 2026-10-17 в
-          # кластере было 334 таких секрета, 22 МиБ, и API-сервер DOKS держит их все в памяти; на откат хватает трёх.
+          # --history-max 3: Helm stores every release revision as a secret (10 per release by default). On 2026-10-17
+          # the cluster had 334 such secrets, 22 MiB, and the DOKS API server keeps them all in memory; three are
+          # enough for a rollback.
           if [ -f "$VALUES_FILE" ]; then
-            # Современный путь: типизированный values-файл из репо приложения.
-            # Источник истины — файл; input params при этом игнорируются.
-            # Монорепо: файл на сервис — deploy/values<image_suffix>.yaml.
+            # The modern path: a typed values file from the application repo.
+            # The file is the source of truth; input params are ignored in that case.
+            # Monorepo: one file per service — deploy/values<image_suffix>.yaml.
             echo "$VALUES_FILE найден — деплой через -f (input params игнорируются)"
             helm upgrade ${{ inputs.app_name }} oci://zot.pushka.biz/charts/${{ inputs.helm_chart }} --version "${{ inputs.chart_version }}" -i --history-max 3 -f "$VALUES_FILE" --set app.image=${IMAGE_REF} "${HELM_WAIT[@]}"
 
-            # Доп. релизы того же образа (воркеры в отдельных подах): deploy/release<image_suffix>.<имя>.yaml.
-            # <имя> из имени файла = имя helm-релиза = app.name внутри файла (по нему же идёт рестарт
-            # deployment). Файлов нет — цикл не выполняется ни разу, поведение прежнее. Удаление файла
-            # релиз из кластера НЕ снимает: `helm uninstall <имя>` — руками.
+            # Extra releases of the same image (workers in separate pods): deploy/release<image_suffix>.<name>.yaml.
+            # <name> from the file name = helm release name = app.name inside the file (the deployment restart also goes
+            # by it). No files: the loop never runs, behavior is as before. Deleting a file does NOT remove
+            # the release from the cluster: run `helm uninstall <name>` by hand.
             shopt -s nullglob
             for f in deploy/release${{ inputs.image_suffix }}.*.yaml; do
               name=$(basename "$f" .yaml)
@@ -1082,10 +1113,11 @@ jobs:
             kubectl rollout restart deployment ${{ inputs.app_name }}
           fi
 
-      # Якорь отката: после УСПЕШНОГО helm upgrade ставим тег :deployed на задеплоенный digest (при провале или откате
-      # шаг не выполняется, и :deployed остаётся на прежнем digest — того, что работает в кластере). Это копия
-      # манифеста внутри реестра без загрузки слоёв: `imagetools create` с одним источником и --prefer-index=false —
-      # побайтовая копия, digest не меняется. Контекст — в шаге Anchor deployed image в prepare-k8s.
+      # Rollback anchor: after a SUCCESSFUL helm upgrade we put the :deployed tag on the deployed digest (on failure
+      # or rollback the step does not run, and :deployed stays on the previous digest, the one running in the
+      # cluster). This is a copy of the manifest inside the registry with no layer upload: `imagetools create` with
+      # one source and --prefer-index=false is a byte-for-byte copy, the digest does not change. Context is in the
+      # Anchor deployed image step in prepare-k8s.
       - name: Login to Container Registry (якорь отката)
         if: ${{ inputs.helm_atomic }}
         continue-on-error: true
@@ -1112,30 +1144,30 @@ jobs:
             fi
             sleep $((attempt * 3))
           done
-          # Деплой уже прошёл и жив, поэтому провал якоря — не красный деплой, а предупреждение в сводке прогона. Образ
-          # держится только тегом latest: если следующая выкатка упадёт или откатится, он потеряет тег, и zot удалит его
-          # через 1–25 ч.
+          # The deploy has already passed and is alive, so a failed anchor is not a red deploy but a warning in the run
+          # summary. The image is kept only by the latest tag: if the next rollout fails or rolls back, this image loses
+          # the tag, and zot deletes it in 1–25 h.
           echo "::warning::не удалось поставить тег :deployed на ${DIGEST}"
 
-  # Sentry release finalize + auto-archive предыдущих:
-  # - releases new            → создаёт release (no-op если уже создан implicitly SDK или vite-plugin'ом)
-  # - releases set-commits    → линкует коммиты для suspect-commits в issues (--auto нужен .git → checkout). Non-fatal.
-  # - releases finalize       → выставляет dateReleased → release получает "checkmark" вместо "Finalize" в UI
-  # - releases deploys ... new → отдельная запись в Releases → Deploys (production env)
-  # - archive prior releases  → API list open releases проекта → archive всё кроме current. Active filter в UI чист.
-  # Пропускается если sentry_finalize=false (сервисы без Sentry-проекта), SENTRY_AUTH_TOKEN
-  # не передан или нет sentry_project/app_name.
-  # Для Nuxt-проектов часть этого уже сделал загрузчик карт @mttzzz/nuxt-sentry (в build-docker, до 0.19.0 — sentryVitePlugin
-  # внутри сборки) — повтор безвреден (idempotent API).
+  # Sentry release finalize + auto-archive of previous ones:
+  # - releases new            → creates the release (no-op if already created implicitly by the SDK or vite-plugin)
+  # - releases set-commits    → links commits for suspect-commits in issues (--auto needs .git → checkout). Non-fatal.
+  # - releases finalize       → sets dateReleased → the release gets a "checkmark" instead of "Finalize" in the UI
+  # - releases deploys ... new → a separate record in Releases → Deploys (production env)
+  # - archive prior releases  → API lists the project's open releases → archive all but current. Clean Active filter in UI.
+  # Skipped if sentry_finalize=false (services without a Sentry project), SENTRY_AUTH_TOKEN
+  # is not passed or there is no sentry_project/app_name.
+  # For Nuxt projects part of this is already done by the @mttzzz/nuxt-sentry source map uploader (in
+  # build-docker, before 0.19.0 — sentryVitePlugin inside the build); repeating it is harmless (idempotent API).
   sentry-finalize:
     needs: [deploy, build-docker]
-    # Образ переиспользован (отпечаток входов совпал) — новой сборки не было, значит и релиза Sentry для этого SHA нет:
-    # создавать пустой релиз и архивировать прежние незачем.
+    # The image was reused (the input fingerprint matched): there was no new build, so there is no Sentry release
+    # for this SHA either: no point in creating an empty release and archiving the previous ones.
     if: ${{ inputs.sentry_finalize && needs.deploy.result == 'success' && needs.build-docker.outputs.image_reused != 'true' }}
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     steps:
-      # Зеркало git платформы hive-ci — см. шаг Git mirror (hive) в build-docker. Здесь оно важнее всего: checkout тянет всю
-      # историю (около 90 МБ у ai.pushka.biz), а с зеркала это секунды.
+      # Git mirror of the hive-ci platform — see the Git mirror (hive) step in build-docker. It matters most here:
+      # checkout pulls the whole history (about 90 MB for ai.pushka.biz), and from the mirror that takes seconds.
       - name: Git mirror (hive)
         id: git_mirror
         continue-on-error: true
@@ -1168,7 +1200,7 @@ jobs:
             echo "::notice::sentry_project/app_name пустой — sentry-finalize пропущен"
             exit 0
           fi
-          # sentry-cli уже на раннере платформы hive-ci (в его образе): установщик нужен только там, где его нет.
+          # sentry-cli is already on the hive-ci platform runner (in its image): the installer is needed only where it is missing.
           command -v sentry-cli > /dev/null || curl -sL https://sentry.io/get-cli/ | bash
           sentry-cli releases new "$SENTRY_RELEASE"
           sentry-cli releases set-commits "$SENTRY_RELEASE" --auto --ignore-missing \
@@ -1176,9 +1208,9 @@ jobs:
           sentry-cli releases finalize "$SENTRY_RELEASE"
           sentry-cli releases deploys "$SENTRY_RELEASE" new -e production
 
-          # Auto-archive: список всех open releases проекта → archive всё кроме current.
-          # API возвращает releases с участием project; archive выставляет status=archived
-          # → Active filter в UI остаётся только с current release.
+          # Auto-archive: list all open releases of the project → archive all but current.
+          # The API returns releases that the project is part of; archive sets status=archived
+          # → only the current release remains under the Active filter in the UI.
           echo "Archiving prior releases for project $SENTRY_PROJECT..."
           curl -sfH "Authorization: Bearer $SENTRY_AUTH_TOKEN" \
             "https://sentry.io/api/0/projects/$SENTRY_ORG/$SENTRY_PROJECT/releases/?per_page=100" \
@@ -1191,9 +1223,9 @@ jobs:
               fi
             done
 
-  # Telegram — только о сбое: при успешной выкатке job пропускается и не занимает раннер. always() обязателен: без него
-  # job пропускался бы вместе с упавшими зависимостями. Ошибка конфигурации (validation_error) роняет build-docker, то
-  # есть тоже даёт failure.
+  # Telegram — failures only: on a successful rollout the job is skipped and does not occupy a runner. always() is
+  # required: without it the job would be skipped along with the failed dependencies. A configuration error
+  # (validation_error) fails build-docker, so it also yields failure.
   notify:
     needs: [build-docker, prepare-k8s, deploy]
     if: ${{ always() && contains(needs.*.result, 'failure') }}
@@ -1205,13 +1237,13 @@ jobs:
           RAW_MSG: ${{ github.event.head_commit.message }}
           RAW_SHA: ${{ github.sha }}
         run: |
-          # Надёжно: только subject-строка, truncate до 200 символов, HTML-escape.
-          # Через env вниз по шагам, чтобы в bash не было GHA-интерполяции
-          # (иначе любые " ` $ из коммита ломают MESSAGE="...").
+          # Reliably: subject line only, truncated to 200 characters, HTML-escaped.
+          # Passed down the steps via env so that there is no GHA interpolation in bash
+          # (otherwise any " ` $ from the commit breaks MESSAGE="...").
           python3 <<'PY' >> "$GITHUB_OUTPUT"
           import os, html
           raw = os.environ.get("RAW_MSG", "") or ""
-          # Первая непустая строка коммита
+          # First non-empty line of the commit message
           first = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
           if len(first) > 200:
               first = first[:200].rstrip() + "…"
@@ -1260,8 +1292,8 @@ jobs:
           DEPLOY_RESULT: ${{ needs.deploy.result }}
           HELM_ATOMIC: ${{ inputs.helm_atomic }}
         run: |
-          # Пояснение под «Failed Step» при helm_atomic: упавший релиз откатывается на прежнюю ревизию, то есть
-          # релиз не сменился (без helm_atomic helm не ждёт подов и этой строки нет).
+          # Explanation under «Failed Step» with helm_atomic: the failed release is rolled back to the previous revision,
+          # that is, the release did not change (without helm_atomic helm does not wait for pods and this line is absent).
           NOTE=""
           if [[ "$HELM_ATOMIC" == "true" && "$DEPLOY_RESULT" == "failure" ]]; then
             NOTE=$'\n'"↩️ <i>helm atomic: упавший релиз откатывается на прежнюю ревизию (helm history).</i>"
