@@ -217,6 +217,15 @@ on:
           required: true  
       BUILD_ARGS:
           required: false
+      # Keys the build needs but the image must not keep (a package registry login): the Dockerfile reads them with
+      # `RUN --mount=type=secret,id=<id>,required=true[,env=<VAR>]`, so they stay out of the layers and the image history,
+      # where BUILD_ARGS of a single-stage image remain. A multi-line value breaks: build-push-action reads every line as a
+      # separate secret and prints the broken ones as warnings.
+      # The values are not part of the inputs hash and, unlike BUILD_ARGS, do not turn image reuse off: a download key does
+      # not change the image. BuildKit leaves them out of the layer cache key too, so a new key alone re-runs nothing.
+      BUILD_SECRETS:
+          description: 'Build secrets for build_mode=docker (input `secrets` of docker/build-push-action): lines `id=value`, one secret per line, JSON on one line. Ignored with build_mode=host. A changed value alone does not rebuild the image or its cached layers. Empty: no secrets.'
+          required: false
       GIT_TOKEN:
           required: false
       PARAMS:
@@ -243,10 +252,11 @@ jobs:
       run:
         shell: bash
     env:
-      # Запись о сборке (build record) docker/build-push-action кладёт в артефакт `<владелец>~<репо>~<id>.dockerbuild`, и в ней
-      # лежат ЗНАЧЕНИЯ build-args. В режиме docker BUILD_ARGS (секрет) идёт в build-args, поэтому с непустым BUILD_ARGS артефакт
-      # не создаётся: в публичном репозитории-потребителе его скачает любой вошедший в GitHub. Остальные записи живут сутки,
-      # а не 90 дней (запись читают сразу после сборки, из сводки job).
+      # docker/build-push-action uploads a build record as the artifact `<owner>~<repo>~<id>.dockerbuild`, and it holds the
+      # VALUES of build-args. In docker mode BUILD_ARGS (a secret) goes into build-args, so with a non-empty BUILD_ARGS there is
+      # no artifact: in a public consumer repository anyone signed in to GitHub could download it. BUILD_SECRETS does not
+      # matter here: the record holds only the ids of `secrets`, not their values. Other records live for a day instead of
+      # 90 (they are read right after the build, from the job summary).
       DOCKER_BUILD_RECORD_UPLOAD: ${{ inputs.build_mode == 'host' || secrets.BUILD_ARGS == '' }}
       DOCKER_BUILD_RECORD_RETENTION_DAYS: 1
     outputs:
@@ -567,6 +577,8 @@ jobs:
           build-args: |
             ${{ secrets.BUILD_ARGS }}
             SENTRY_RELEASE=${{ github.sha }}
+          secrets: |
+            ${{ secrets.BUILD_SECRETS }}
           # Scope на приложение: без него все сервисы монорепо пишут в один кэш GHA (`buildkit`) и
           # затирают друг другу индекс — omp-chat ai.pushka.biz попадал в кэш в 2 сборках из 6.
           # Замер 01.10: шаг сборки с попаданием 53–62 с, с промахом 297–309 с — держит его пуш
@@ -597,6 +609,8 @@ jobs:
           build-args: |
             ${{ secrets.BUILD_ARGS }}
             SENTRY_RELEASE=${{ github.sha }}
+          secrets: |
+            ${{ secrets.BUILD_SECRETS }}
           # Кэш — как в первой попытке: строки type=gha только вне режима платформы.
           cache-from: |
             ${{ steps.platform.outputs.buildkit == '' && format('type=gha,scope={0}', inputs.app_name) || '' }}
