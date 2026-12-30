@@ -222,7 +222,11 @@ on:
           required: true  
       TELEGRAM_CHAT_ID:
           required: true  
+      # Not for tokens in docker mode: build-push-action prints the build args in the metadata of the build step, and GitHub
+      # hides a secret only as a whole or line by line, not a value inside its line. Build args also stay in the history of a
+      # single-stage image. The step «Mask secret values of BUILD_ARGS» is only a net for whoever forgets.
       BUILD_ARGS:
+          description: 'Lines `NAME=value`: build args with build_mode=docker, environment of the build with build_mode=host. With build_mode=docker put no tokens or keys here, their values end up in the build log and the image history: use BUILD_SECRETS.'
           required: false
       # Keys the build needs but the image must not keep (a package registry login): the Dockerfile reads them with
       # `RUN --mount=type=secret,id=<id>,required=true[,env=<VAR>]`, so they stay out of the layers and the image history,
@@ -571,6 +575,30 @@ jobs:
           # Force the "latest" tag
           echo "tag=latest" >> $GITHUB_OUTPUT
           echo "Using tag: latest"
+
+      # A net, not a permission: tokens belong in BUILD_SECRETS (see BUILD_ARGS in the inputs above). It hides the values in
+      # the log only, they still get into the image history. Values under 8 characters are left alone: a mask works on the
+      # whole job, and GitHub drops a job output that contains a masked value, so hiding something like "1" would lose the
+      # image digest.
+      - name: Mask secret values of BUILD_ARGS
+        if: inputs.build_mode != 'host' && steps.reuse.outputs.hit != 'true'
+        env:
+          BUILD_ARGS: ${{ secrets.BUILD_ARGS }}
+        run: |
+          shopt -s nocasematch
+          while IFS= read -r line; do
+            name=${line%%=*}
+            [[ "$line" == *=* && "$name" =~ TOKEN|KEY|SECRET|PASS ]] || continue
+            # build-push-action trims the line, so the mask must not carry trailing spaces or \r either.
+            value=${line#*=}
+            value=${value%"${value##*[![:space:]]}"}
+            if (( ${#value} < 8 )); then
+              echo "BUILD_ARGS: the value of ${name} is too short to mask"
+              continue
+            fi
+            # % starts an escape sequence in workflow commands.
+            echo "::add-mask::${value//%/%25}"
+          done <<< "$BUILD_ARGS"
 
       # The push to the registry is the only step that routinely breaks through no fault of ours: the registry may
       # drop the blob upload session (until 2026-08 zot cut off ANY request longer than 60s with the default
